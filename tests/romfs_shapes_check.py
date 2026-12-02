@@ -170,7 +170,9 @@ def production_functions():
             elif source[end] == '}': depth -= 1
             end += 1
         functions.append(source[match.start():end])
-    return '\n'.join(state + functions)
+    appimage_tool = re.search(r'(?m)^#define APPIMAGE_TOOL .+$', source)
+    assert appimage_tool, 'production AppImage command not found'
+    return '\n'.join([appimage_tool.group(), *state, *functions])
 
 
 def main():

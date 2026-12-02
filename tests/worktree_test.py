@@ -2,7 +2,7 @@
 
 Proves that marker files in the linked directories and in the linked file survive:
   1. tools/worktree.py remove,
-  2. git worktree remove --force with the junctions still in place,
+  2. Git's removal of a worktree with symlinks on Linux and refusal to remove a locked junction worktree on Windows,
   3. git worktree prune after the worktree directory is deleted with its junctions in place.
 Also checks that git status in a worktree shows no untracked or typechanged entry for the links.
 Run with the repo's Python: tests/worktree_test.py
@@ -50,7 +50,7 @@ def make_repo(base):
     shutil.copy(ROOT / 'tools' / 'worktree.py', main / 'tools' / 'worktree.py')
     (main / '.gitignore').write_text(IGNORED)
     (main / 'README.md').write_text('x\n')
-    git(main, 'init', '-b', 'main')
+    git(main, 'init', '-b', worktree.BASE_BRANCH)
     git(main, 'config', 'user.email', 't@t')
     git(main, 'config', 'user.name', 't')
     git(main, 'add', '.')
@@ -76,7 +76,7 @@ def main():
         assert wt.resolve() == (main_dir / '.worktrees' / 'a').resolve(), wt
         for d in worktree.LINK_DIRS:
             if (main_dir / d).is_dir():
-                assert os.path.isjunction(wt / d), d
+                assert (os.path.isjunction(wt / d) if os.name == 'nt' else (wt / d).is_symlink()), d
         assert (wt / 'build' / 'deep' / 'marker.txt').read_text() == 'keep'
         assert os.path.samefile(wt / 'config.local.toml', main_dir / 'config.local.toml')
         status = git(wt, 'status', '--porcelain', '--ignored=no')
@@ -107,15 +107,27 @@ def main():
         assert 'task/b' not in git(main_dir, 'branch', '--list')
         check(main_dir, 'remove --delete-branch after merge')
 
-        # raw git: worktree remove --force with the links in place
+        # Git must leave a junction worktree locked until the helper strips its links.
         wt = Path(tool(main_dir, 'new', 'c').strip())
-        git(main_dir, 'worktree', 'remove', '--force', str(wt))
-        check(main_dir, 'raw git worktree remove --force')
+        if os.name == 'nt':
+            assert f'locked {worktree.SHARED_DATA_LOCK}' in git(main_dir, 'worktree', 'list', '--porcelain')
+            r = subprocess.run(['git', '-C', str(main_dir), 'worktree', 'remove', '--force', str(wt)],
+                               capture_output=True, text=True)
+            assert r.returncode != 0 and os.path.isjunction(wt / 'build'), r.stderr
+            check(main_dir, 'raw Git removal refused')
+            tool(main_dir, 'remove', 'c')
+        else:
+            git(main_dir, 'worktree', 'remove', '--force', str(wt))
+        assert not wt.exists()
+        check(main_dir, 'remove shared worktree')
 
         # raw: delete the worktree directory with the junctions in place, then prune
         wt = Path(tool(main_dir, 'new', 'e').strip())
         shutil.rmtree(wt)
-        git(main_dir, 'worktree', 'prune')
+        if os.name == 'nt':
+            git(main_dir, 'worktree', 'unlock', str(wt))
+        git(main_dir, 'worktree', 'prune', '--expire', 'now')
+        assert 'branch refs/heads/task/e' not in git(main_dir, 'worktree', 'list', '--porcelain')
         check(main_dir, 'rmtree of a linked worktree, then git worktree prune')
         print('PASS')
     finally:

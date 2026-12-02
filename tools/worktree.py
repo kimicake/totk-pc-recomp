@@ -7,8 +7,8 @@
 A worktree holds tracked files only. build/, generated/, refs/, toolchain/, .venv/, .venv-py314/, game/, and the local
 agent setup .claude/ and notes/ of the main checkout appear in it as directory junctions, config.local.toml and
 CLAUDE.local.md as hard links. Nothing is copied.
-`remove` deletes the links first (os.rmdir / os.unlink never follow a junction), checks that none is left, and only
-then lets git delete the worktree. Stdlib only.
+On Windows, a Git lock blocks normal and single-force removal of worktrees with shared directory junctions.
+`remove` drops the links first, releases its own lock, then lets Git delete the worktree. Stdlib only.
 """
 import argparse
 import os
@@ -22,6 +22,7 @@ LINK_FILES = ['config.local.toml', 'CLAUDE.local.md']
 # Task branches start from and merge into dev; main moves only at a release.
 BASE_BRANCH = 'dev'
 TAG_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
+SHARED_DATA_LOCK = 'Shared directory junctions. Remove with tools/worktree.py.'
 
 
 def git(cwd, *args, check=True):
@@ -89,17 +90,21 @@ def unlink_data(wt):
 
 
 def wt_path(main, tag):
-    return main / '.worktrees' / tag
+    if not TAG_RE.fullmatch(tag):
+        sys.exit(f'bad tag {tag!r}')
+    wt = main / '.worktrees' / tag
+    if wt.resolve() != wt:
+        sys.exit(f'{wt} resolves outside its expected worktree path')
+    return wt
 
 
 def cmd_new(a):
-    if not TAG_RE.match(a.tag):
-        sys.exit(f'bad tag {a.tag!r}')
     main = main_checkout(Path(__file__).resolve().parent)
     wt = wt_path(main, a.tag)
     if wt.exists():
         sys.exit(f'{wt} exists')
-    git(main, 'worktree', 'add', str(wt), '-b', f'task/{a.tag}', a.base)
+    lock = ['--lock', '--reason', SHARED_DATA_LOCK] if os.name == 'nt' and any((main / n).is_dir() for n in LINK_DIRS) else []
+    git(main, 'worktree', 'add', *lock, str(wt), '-b', f'task/{a.tag}', a.base)
     made = link_data(main, wt)
     print(wt)
     print('linked: ' + ', '.join(made), file=sys.stderr)
@@ -141,7 +146,15 @@ def cmd_remove(a):
         merged = git(main, 'branch', '--merged', BASE_BRANCH, '--format=%(refname:short)').stdout.split()
         if branch not in merged:
             sys.exit(f'{branch} is not merged into {BASE_BRANCH}; pass --force to delete it anyway')
+    record = next((w for w in worktrees(main) if Path(w['worktree']) == wt), None)
+    if record is None:
+        sys.exit(f'{wt} is not a registered worktree')
+    lock = record.get('locked')
+    if lock is not None and lock != SHARED_DATA_LOCK:
+        sys.exit(f'{wt} is locked: {lock or "no reason given"}')
     unlink_data(wt)
+    if lock is not None:
+        git(main, 'worktree', 'unlock', str(wt))
     git(main, 'worktree', 'remove', *(['--force'] if a.force else []), str(wt))
     print(f'removed {wt}')
     if a.delete_branch:

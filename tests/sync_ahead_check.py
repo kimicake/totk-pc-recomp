@@ -42,6 +42,8 @@ static const char *cfg_value(const char *name) {
     return enabled == 2 ? "check" : enabled ? "1" : "0";
 }
 static int entry_calls, lag_calls, done_calls, done_ok, oneshot_calls;
+static int counter_frame_calls;
+static void vk_counter_frame(void) { counter_frame_calls++; }
 static int vk_ahead_on;   // the detector: check mode, or the switch on with TOTK_SYNC_AHEAD_CHECK=1 (det)
 static uint64_t oneshot, oneshot_lo, oneshot_hi;   // the back end's one-off value (vk_ahead_oneshot: in (lo, hi] or 0)
 static uint64_t vk_ahead_oneshot(uint64_t lo, uint64_t hi) {
@@ -112,11 +114,13 @@ int main(int argc, char **argv) {
         int oneshot_asked = on && lagcase;
         oneshot_cases += oneshot_asked && late > 20;
         int checked = vk_ahead_on && sync.fenced && timeout && lr == site;
+        int counter_frame = on && sync.fenced && timeout && lr == site;
         int checkcase = checked && target > 20 && target <= 40;   // check: as if the GPU were behind
         relaxed_cases += relaxed; polls += timeout == 0; other_waits += lr != site;
         if (relaxed) target = late;
         replay_calls = shadow_calls = sync_calls = wait_calls = oneshot_calls = 0;
         entry_calls = lag_calls = done_calls = 0;
+        counter_frame_calls = 0;
         synced = waited = waited_timeout = replay_value = UINT64_MAX;
         pa_guard = 0;
         Cpu cpu = {0}; cpu.x[0] = (uintptr_t)&sync; cpu.x[1] = timeout; cpu.x[30] = lr;
@@ -125,6 +129,7 @@ int main(int argc, char **argv) {
         assert(oneshot_calls == oneshot_asked);
         if (oneshot_asked) assert(oneshot_lo == 20 && oneshot_hi == sync.fence);
         assert(entry_calls == checked && lag_calls == checked && done_calls == checked);
+        assert(counter_frame_calls == counter_frame);
         if (checked && check) {   // exact wait, the late one's value told to the check
             assert(lag_asked == sync.fence && lag_value == (checkcase ? 20 : sync.fence));
             assert(lag_behind == (initial_done < sync.fence));
