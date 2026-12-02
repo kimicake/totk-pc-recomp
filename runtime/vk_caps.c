@@ -66,6 +66,26 @@ int vk_caps_gpl(const VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT *f,
     return vk_caps.gpl;
 }
 
+const char *vk_caps_ray_query(VkCtx *c) {
+    VkPhysicalDeviceAccelerationStructurePropertiesKHR as = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
+    VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &as};
+    vkGetPhysicalDeviceProperties2(c->phys, &p);
+    if (as.maxGeometryCount < 1 || as.maxPrimitiveCount < 1 || as.maxInstanceCount < 2)
+        return "acceleration structure build limits";
+    // Fixed descriptor bindings need neither dynamic indexing nor update-after-bind features.
+    if (as.maxPerStageDescriptorAccelerationStructures < 1 || as.maxDescriptorSetAccelerationStructures < 1)
+        return "acceleration structure descriptor limits";
+    uint32_t align = as.minAccelerationStructureScratchOffsetAlignment;
+    if (!align || align & (align - 1)) return "acceleration structure scratch alignment";
+    VkFormatProperties format;
+    vkGetPhysicalDeviceFormatProperties(c->phys, VK_FORMAT_R32G32B32_SFLOAT, &format);
+    if (!(format.bufferFeatures & VK_FORMAT_FEATURE_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR))
+        return "R32G32B32_SFLOAT acceleration structure vertices";
+    c->ray_scratch_alignment = align;
+    return NULL;
+}
+
 static int has_ext(const VkExtensionProperties *ep, uint32_t n, const char *name) {
     for (uint32_t i = 0; i < n; i++)
         if (!strcmp(ep[i].extensionName, name)) return 1;

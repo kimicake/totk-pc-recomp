@@ -19,3 +19,15 @@ Use one mesh in a bottom-level acceleration structure (BLAS) and two transformed
 - The synthetic probe passes without game files and reports hit and miss results within the RT00 fixture tolerance, including after an instance transform changes.
 - Validation reports no new messages during repeated build, trace, reuse, and teardown. Deliberately disable capabilities and confirm that device initialization and standard rendering still work. Record actual unsupported-hardware coverage separately.
 - With ray tracing disabled, the probe or instrumentation shows zero ray dispatches and zero acceleration-structure or RT scratch allocations. Hand the feature contract and submission lifetime rules to RT02.
+
+## Probe and feature contract
+
+Use `TOTK_VK_RAY_QUERY=1` with `totk.exe --probe-ray-query`. The probe works without game files. Add
+`TOTK_VK_VALIDATION=1` for the validation layer or `TOTK_VK_NO_RAY_QUERY=1` to force the unsupported path.
+The disabled or unavailable probe prints its zero work counts and reports a skip. Gameplay uses the raster renderer.
+
+Ray-query support belongs to the selected Vulkan device. The probe uses two fixed descriptors and records on the
+graphics queue. Build uploads must be visible to AS build reads, BLAS writes to TLAS build reads, and TLAS writes
+to compute ray-query reads. GPU result writes must be made visible to host reads. Keep the acceleration structures,
+their backing buffers, scratch, command storage and descriptor sets alive until the last submission using them
+completes. The synchronous probe waits on that submission's fence before rebuilding, reusing or destroying resources.

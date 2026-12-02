@@ -295,12 +295,16 @@ typedef struct {
     VkPhysicalDeviceAntiLagFeaturesAMD al;
 } FeatureChain;
 
+static const char *const k_ray_ext[] = {
+    VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, VK_KHR_RAY_QUERY_EXTENSION_NAME,
+    VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME};
+
 static int create_device(void) {
     uint32_t ne = 0;
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
     VkExtensionProperties *ep = calloc(ne ? ne : 1, sizeof *ep);
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, ep);
-    const char *ext[52];
+    const char *ext[55];
     uint32_t n_ext = 0;
     for (size_t i = 0; i < sizeof k_required_ext / sizeof *k_required_ext; i++) ext[n_ext++] = k_required_ext[i];
     // VK_EXT_external_memory_host is optional: without it (or with TOTK_VK_NO_HOST_IMPORT=1, which tests that path on
@@ -407,6 +411,13 @@ static int create_device(void) {
         gpl_link = tail;
         CHAIN(gpl, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT);
     }
+    // Core Vulkan 1.3 supplies the promoted BDA, descriptor indexing and SPIR-V dependencies.
+    const char *ray_enable = getenv("TOTK_VK_RAY_QUERY"), *ray_mask = getenv("TOTK_VK_NO_RAY_QUERY");
+    const char *ray_off = !ray_enable || strcmp(ray_enable, "1") ? "disabled (set TOTK_VK_RAY_QUERY=1)"
+                        : ray_mask && !strcmp(ray_mask, "1") ? "capabilities masked (TOTK_VK_NO_RAY_QUERY=1)"
+                        : NULL;
+    for (size_t i = 0; i < sizeof k_ray_ext / sizeof *k_ray_ext && !ray_off; i++)
+        if (!has_ext(ep, ne, k_ray_ext[i])) ray_off = k_ray_ext[i];
     free(ep);
 
     // The driver fills the chain with what it supports; the same chain then enables all of it (robustBufferAccess
@@ -419,7 +430,7 @@ static int create_device(void) {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT};
         VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &gp};
         vkGetPhysicalDeviceProperties2(g_vk.phys, &p2);
-        if (!vk_caps_gpl(&c->gpl, &gp)) { *gpl_link = NULL; n_ext -= 2; }
+        if (!vk_caps_gpl(&c->gpl, &gp)) { tail = gpl_link; *tail = NULL; n_ext -= 2; }
     }
     const VkPhysicalDeviceFeatures *h = &c->f2.features;
     const char *miss = NULL;
@@ -475,11 +486,47 @@ static int create_device(void) {
                                           .queueFamilyIndex = g_vk.xfer_family, .queueCount = 1, .pQueuePriorities = &prio};
         nqi = 2;
     }
+    VkPhysicalDeviceRayQueryFeaturesKHR ray = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR as = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, .pNext = &ray};
+    if (!ray_off) {
+        VkPhysicalDeviceFeatures2 f = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &as};
+        vkGetPhysicalDeviceFeatures2(g_vk.phys, &f);
+        if (!c->f12.bufferDeviceAddress) ray_off = "bufferDeviceAddress feature";
+        else if (!as.accelerationStructure) ray_off = "accelerationStructure feature";
+        else if (!ray.rayQuery) ray_off = "rayQuery feature";
+        else ray_off = vk_caps_ray_query(&g_vk);
+    }
+    uint32_t raster_ext_count = n_ext;
+    if (!ray_off) {
+        // Enable only the two features used by fixed descriptors and device builds.
+        as = (VkPhysicalDeviceAccelerationStructureFeaturesKHR){
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
+            .pNext = &ray, .accelerationStructure = VK_TRUE};
+        ray.rayQuery = VK_TRUE;
+        *tail = &as;
+        for (size_t i = 0; i < sizeof k_ray_ext / sizeof *k_ray_ext; i++) ext[n_ext++] = k_ray_ext[i];
+    }
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &c->f2, .queueCreateInfoCount = nqi,
                              .pQueueCreateInfos = qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
     VkResult r = vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.device);
+    char ray_error[64];
+    if (r != VK_SUCCESS && !ray_off) {
+        snprintf(ray_error, sizeof ray_error, "vkCreateDevice with ray queries failed (%d)", (int)r);
+        ray_off = ray_error;
+        g_vk.ray_scratch_alignment = 0;
+        *tail = NULL;
+        di.enabledExtensionCount = raster_ext_count;
+        r = vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.device);
+    }
     free(c);
-    if (r != VK_SUCCESS) { rt_log("vk: vkCreateDevice failed (%d)", (int)r); return 0; }
+    if (ray_off) rt_log("vk: ray queries off: %s", ray_off);
+    else rt_log("vk: ray queries enabled (scratch alignment %u)", g_vk.ray_scratch_alignment);
+    if (r != VK_SUCCESS) {
+        g_vk.device = VK_NULL_HANDLE;
+        rt_log("vk: vkCreateDevice failed (%d)", (int)r);
+        return 0;
+    }
     vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, 0, &g_vk.gfx_queue);
     if (g_vk.xfer_family != g_vk.gfx_family) vkGetDeviceQueue(g_vk.device, g_vk.xfer_family, 0, &g_vk.xfer_queue);
     else { g_vk.xfer_queue = g_vk.gfx_queue; g_vk.xfer_shared = 1; }
@@ -659,7 +706,12 @@ int vk_selftest(void) {
 int probe_vkdevice(void) {
     int rc = vk_selftest();
     VkCtx *c = vk_ctx();
-    if (rc || !c) { printf("probe-vkdevice: FAILED (selftest %d)\n", rc ? rc : 1); vk_shutdown(); return 1; }
+    if (rc || !c) {
+        printf("probe-vkdevice: FAILED (selftest %d)\n", rc ? rc : 1);
+        if (c) vk_mem_shutdown();
+        vk_shutdown();
+        return 1;
+    }
     uint32_t v = c->props.apiVersion;
     printf("probe-vkdevice: device %d \"%s\" api %u.%u.%u, gfx queue family %u, transfer family %u%s, host import alignment %#x\n",
            c->device_index, c->props.deviceName, VK_API_VERSION_MAJOR(v), VK_API_VERSION_MINOR(v), VK_API_VERSION_PATCH(v),
@@ -670,6 +722,7 @@ int probe_vkdevice(void) {
            c->has_conditional_rendering, c->has_transform_feedback, c->has_provoking_vertex, c->has_robustness2,
            c->has_device_fault, c->has_memory_budget, c->has_buffer_device_address, c->has_fragment_shader_interlock,
            c->has_buffer_marker, c->has_nv_checkpoints, c->validation);
+    vk_mem_shutdown();
     vk_shutdown();
     printf("probe-vkdevice: %s (validation errors %ld)\n", g_errors_total ? "FAILED" : "passed", g_errors_total);
     return g_errors_total ? 1 : 0;

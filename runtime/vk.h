@@ -48,6 +48,7 @@ typedef struct VkCtx {
     int feedback;                           // VK_FEEDBACK_*
     int has_external_memory_host;           // VK_EXT_external_memory_host; without it CPU-visible pools get shadow
                                             // storage (vk_memory.c mirror_mode), as under Wine
+    uint32_t ray_scratch_alignment;         // nonzero when the optional ray-query feature is enabled
     uint32_t min_imported_host_alignment;   // VK_EXT_external_memory_host
     VkDeviceSize vma_block;                 // VMA's block size for heaps over 1 GiB (TOTK_VMA_BLOCK_MIB, vk_device.c)
     int device_index;                       // index in vkEnumeratePhysicalDevices
@@ -76,6 +77,8 @@ void vk_caps_features(VkPhysicalDeviceFeatures *f);   // before vkCreateDevice (
 // 1 = enable the extensions (VK_KHR_pipeline_library, VK_EXT_graphics_pipeline_library) and the feature.
 int vk_caps_gpl(const VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT *f,
                 const VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT *p);
+// Before device creation, after checking ray-query extensions. Return the reason this fixture cannot run, or NULL.
+const char *vk_caps_ray_query(VkCtx *c);
 void vk_caps_init(VkCtx *c);                          // after it: pretend limits, fallbacks, the boot report
 
 VkCtx *vk_ctx(void);                        // NULL until vk_init() succeeded

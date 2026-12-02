@@ -1,0 +1,26 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+layout(local_size_x = 5) in;
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
+
+struct Hit {
+    uint instance_id;
+    float distance;
+};
+layout(std430, set = 0, binding = 1) writeonly buffer Results {
+    Hit hits[];
+};
+
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    const float x[5] = float[5](0.0, 2.0, 3.0, -3.0, 0.0);
+    rayQueryEXT ray;
+    rayQueryInitializeEXT(ray, scene, gl_RayFlagsOpaqueEXT, 0xff,
+        vec3(x[i], 0, 0), 0.01, vec3(0, 0, -1), i == 4 ? 1.9 : 4.0);
+    while (rayQueryProceedEXT(ray)) {}
+    if (rayQueryGetIntersectionTypeEXT(ray, true) == gl_RayQueryCommittedIntersectionTriangleEXT)
+        hits[i] = Hit(rayQueryGetIntersectionInstanceCustomIndexEXT(ray, true), rayQueryGetIntersectionTEXT(ray, true));
+    else
+        hits[i] = Hit(0xffffffffu, -1.0);
+}
