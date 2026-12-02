@@ -3071,31 +3071,16 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info, const uint64_t *b
         D->RS.volatile_ |= fvol0;
         if (fcand) fs_check(ex, &d[d0[1]], nd - d0[1]);   // check mode: what on would have kept
     }
-    // Under the validation layer, a new graphics layout binds set 1 before set 0 is pushed or bound. The layer (SDK
-    // 1.4.363, PipelineLayoutCompatDef::operator==) takes any two INDEPENDENT_SETS layouts as compatible, so
-    // vkCmdPushDescriptorSetKHR keeps the push set it made for an earlier layout and drops writes to bindings that
-    // layout lacks (false VUID-vkCmdDrawIndexed-None-08114, then an access violation inside the layer). A bind at set 1
-    // disturbs set 0 by its canonical id, which drops the layer's push set: the push after it gets a new one.
-    int set1_first = 0;
     if (gfx && info->layout != D->B.ds_layout) {   // another layout: sets bound before may be disturbed
         D->B.ds_layout = info->layout;
         D->B.ds_bound[0] = D->B.ds_bound[1] = VK_NULL_HANDLE;
         D->B.ds_pushed[0] = D->B.ds_pushed[1] = 0;
-        set1_first = n_sets == 2 && vk_ctx()->validation;
     }
-    for (uint32_t k = 0; k < n_sets; k++) {
-        uint32_t s = set1_first ? 1 - k : k, i0 = lo[s], i1 = hi[s];
+    for (uint32_t s = 0; s < n_sets; s++) {
+        uint32_t i0 = lo[s], i1 = hi[s];
         const VkDescSlot *ds = &d[d0[s]];
         uint32_t dbytes = (uint32_t)(((s + 1 < n_sets ? d0[s + 1] : nd) - d0[s]) * sizeof *d);
-        if (s && i1 == i0) {               // no fragment stage: set 1 is empty and unused
-            if (set1_first) {              // bound only to drop the layer's push set (comment above)
-                VkDescriptorSet set = alloc_set(ex, info->set_layout1);
-                vkCmdBindDescriptorSets(ex->cb, info->bind_point, info->layout, 1, 1, &set, 0, NULL);
-                D->B.ds_bound[1] = set, D->B.ds_pushed[1] = 0;
-                D->RS.cmds++;
-            }
-            continue;
-        }
+        if (s && i1 == i0) continue;       // without a fragment stage, set 1 is empty and unused
         if (s ? info->push1 : info->push) {
             uint32_t n = gfx && push_skip_on() ? dbytes : 0;
             if (inc && bim == 1 && !changed[s] && n && D->B.ds_pushed[s] && D->DS.pn[s] == n) {   // psig holds ds
@@ -4182,15 +4167,6 @@ static void mo_emit(VkCommandBuffer cb) {
         if (!p || memcmp(q->bias, p->bias, sizeof q->bias)) vkCmdSetDepthBias(cb, q->bias[0], q->bias[1], q->bias[2]);
         uint32_t n_sets = info->n_sets ? info->n_sets : 1;
         const VkDescSlot *d = MQ.desc + q->desc;
-        // Under the validation layer, a new layout binds set 1 before set 0 is pushed, as the replay's draws do
-        // (bind_descriptors, the comment at set1_first): the layer (SDK 1.4.363) keeps the push set it made for an
-        // earlier INDEPENDENT_SETS layout and drops writes to bindings that layout lacks, then reports the motion draw's
-        // last-frame banks as missing (VUID-vkCmdDrawIndexed-None-08114, "vp_c20") and faults inside the layer. The bind
-        // at set 1 disturbs set 0, so the push below gets a new push set.
-        if (n_sets == 2 && lay[0] != info->layout && info->push && !info->push1 && q->set[1] && vk_ctx()->validation) {
-            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, info->layout, 1, 1, &q->set[1], 0, NULL);
-            bound[1] = q->set[1], lay[1] = info->layout, pinfo[1] = info, pdesc[1] = -1, MO.e_sets++;
-        }
         for (uint32_t s = 0, i0 = 0, k0 = 0; s < n_sets && s < 2; s++) {
             uint32_t i1 = i0, k1 = k0;
             while (i1 < info->n_bindings && (n_sets == 1 || info->bindings[i1].set == s))

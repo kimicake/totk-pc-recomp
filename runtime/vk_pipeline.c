@@ -79,6 +79,7 @@ static struct {
     int indep;                         // stage-independent layouts (vk_caps.gpl): vertex set 0, fragment set 1
     int push_stage;                    // GFX_STAGE_* whose set is pushed with independent layouts
     int no_push;                       // TOTK_PUSH_STAGE=none (default on ANV): every set comes from the pools
+    int push_indep;                    // allow push sets in stage-independent graphics layouts
     int gpl;                           // draws whose pipeline is building get a fast-linked one (vk_caps.gpl)
     struct { uint64_t links, wlinks, dlinks, requeued, link_fail, defer, lib_n[4], lib_fail, swaps, slow, pre_used[4]; double link_ms, link_max, lib_ms[4], lib_max[4], dlink_ms, dlink_max; } g;
     int vs_outs_all;                   // TOTK_VS_OUTS: 0 union of paired fragment inputs, 1 (all) all 32 output locations
@@ -249,9 +250,12 @@ static int ensure_init(void) {
     // (vk_exec_draw.c bind_resources), so on a discrete GPU under ANV no set is pushed. Integrated Intel GPUs keep
     // pushing: their copy reads system memory, and the pool path has not been timed there.
     P.no_push = ps && *ps ? !strcmp(ps, "none") : vk_caps.anv_discrete;
+    // Khronos validation (SDK 1.4.363, PipelineLayoutCompatDef::operator==) can reuse a push set from an
+    // incompatible independent layout. Pooled sets keep descriptor templates and give the layer the correct layout.
+    P.push_indep = !P.no_push && !c->validation;
     P.vs_outs_all = vo && !strcmp(vo, "all");
     if (P.indep) rt_log("vk_pipeline: stage-independent layouts: vertex set 0, fragment set 1, %s; vertex outputs: %s",
-                        P.no_push ? "no set pushed" : P.push_stage == GFX_STAGE_VS ? "vertex set pushed" : "fragment set pushed",
+                        !P.push_indep ? "no set pushed" : P.push_stage == GFX_STAGE_VS ? "vertex set pushed" : "fragment set pushed",
                         P.vs_outs_all ? "all 32 locations" : "union of paired fragment inputs");
     else if (P.no_push) rt_log("vk_pipeline: no descriptor set pushed, every set comes from the pools");
     // vk_device.c enables every feature the GPU reports in this chain, so the query tells what is enabled.
@@ -1256,8 +1260,8 @@ static Layout *layout_pair(Bindings *B, Bindings *F) {
     if (!l) return NULL;
     l->hash = h, l->n = n, l->n0 = n0;
     memcpy(l->b, B->b, n * sizeof *B->b);
-    l->push = !P.no_push && P.push_stage == GFX_STAGE_VS && tv <= (int64_t)P.max_push;
-    l->push1 = !P.no_push && P.push_stage == GFX_STAGE_FS && F->n && tf <= (int64_t)P.max_push;
+    l->push = P.push_indep && P.push_stage == GFX_STAGE_VS && tv <= (int64_t)P.max_push;
+    l->push1 = P.push_indep && P.push_stage == GFX_STAGE_FS && F->n && tf <= (int64_t)P.max_push;
     VkDescriptorSetLayoutCreateInfo s0 = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                           .flags = l->push ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0,
                                           .bindingCount = n0, .pBindings = l->b};
