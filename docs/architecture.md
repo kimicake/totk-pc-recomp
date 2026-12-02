@@ -98,6 +98,8 @@ Every guest thread is a host thread. TotK assumes Horizon's scheduler: three app
 
 ### 4. Graphics
 
+Proposed work on this backend is in the [ray-tracing implementation stages](ray-tracing/README.md).
+
 - NVN front end from MacNativeGames (`nvn_api_*.c`, `nvn_obj.h`, texture layout and deswizzle). The game records command buffers through it; nothing reaches the GPU until the game submits.
 - Vulkan 1.3 back end in place of MacNativeGames' Metal one. At `QueueSubmitCommands` the recorded NVN commands are replayed into Vulkan command buffers (`vk_exec*.c`).
 - Memory pools. Apple's unified memory let MacNativeGames use the game's pools zero-copy. The back end imports the pools as host memory (`VK_EXT_external_memory_host`); under Wine, or on a GPU without the extension, CPU-visible pools get shadow storage instead (host-visible copies, `vk_memory.c` `mirror_mode`). On a discrete GPU, pools bound as buffers are mirrored in device-local memory and the pages the CPU wrote (write watch, above) are uploaded before a replay. A pool whose mirror does not fit the VRAM budget or the system memory above `mem_mirror_floor_mib` stays imported; every 30 frames up to four of those whose mirror fits again get it at the start of a submission, so each submission records the pool against one buffer (`vk_memory.c` `mirror_retry_pass`, `TOTK_MEM_MIRROR_RETRY`), and the new mirror starts with a whole-range copy that runs on the GPU queue after the writes the pool took while imported; idle pool regions are made read-only so the write-watch queries skip them (`vk_memory.c`). GPU-rendered textures are written back when the CPU reads them: on a pool invalidate, on a CPU copy, and for small targets once the CPU waits for a fence (`vk_texture.c`).
