@@ -2608,12 +2608,15 @@ static int merge_init(VkCtx *c) {
     VkShaderModuleCreateInfo mi = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof wb_merge_spv,
                                    .pCode = wb_merge_spv};
     VkShaderModule m = VK_NULL_HANDLE;
-    if (!WM.push || vkCreateDescriptorSetLayout(c->device, &dci, NULL, &WM.dsl) != VK_SUCCESS) goto fail;
+    VkDescriptorSetLayout dsl;
+    if (!WM.push || vkCreateDescriptorSetLayout(c->device, &dci, NULL, &dsl) != VK_SUCCESS) goto fail;
+    WM.dsl = dsl;
     VkPipelineLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
                                      .pSetLayouts = &WM.dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
-    if (vkCreatePipelineLayout(c->device, &li, NULL, &WM.layout) != VK_SUCCESS ||
-        vkCreateShaderModule(c->device, &mi, NULL, &m) != VK_SUCCESS)
-        goto fail;
+    VkPipelineLayout layout;
+    if (vkCreatePipelineLayout(c->device, &li, NULL, &layout) != VK_SUCCESS) goto fail;
+    WM.layout = layout;
+    if (vkCreateShaderModule(c->device, &mi, NULL, &m) != VK_SUCCESS) goto fail;
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                                       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"},
@@ -4448,6 +4451,11 @@ void vk_mem_shutdown(void) {
     __atomic_add_fetch(&pool_gen, 1, __ATOMIC_RELEASE);
     nphys = 0;
     plat_mutex_unlock(&pool_lock);
+    vkDestroyPipeline(c->device, WM.pipe, NULL);
+    vkDestroyPipelineLayout(c->device, WM.layout, NULL);
+    vkDestroyDescriptorSetLayout(c->device, WM.dsl, NULL);
+    memset(&WM, 0, sizeof WM);
+
     plat_mutex_lock(&gen_lock);
     for (uint64_t i = 0; i < GEN_CHUNKS; i++) free(gen_chunk[i]), gen_chunk[i] = NULL;
     plat_mutex_unlock(&gen_lock);

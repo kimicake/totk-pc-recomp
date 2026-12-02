@@ -8,6 +8,7 @@ A worktree holds tracked files only. build/, generated/, refs/, toolchain/, .ven
 agent setup .claude/ and notes/ of the main checkout appear in it as directory junctions, config.local.toml and
 CLAUDE.local.md as hard links. Nothing is copied.
 On Windows, a Git lock blocks normal and single-force removal of worktrees with shared directory junctions.
+Redirected stdout on Windows uses UTF-8 so paths survive capture by another process.
 `remove` drops the links first, releases its own lock, then lets Git delete the worktree. Stdlib only.
 """
 import argparse
@@ -26,7 +27,8 @@ SHARED_DATA_LOCK = 'Shared directory junctions. Remove with tools/worktree.py.'
 
 
 def git(cwd, *args, check=True):
-    r = subprocess.run(['git', '-C', str(cwd), *args], capture_output=True, text=True)
+    r = subprocess.run(['git', '-C', str(cwd), *args], capture_output=True)
+    r.stdout, r.stderr = os.fsdecode(r.stdout), os.fsdecode(r.stderr)
     if check and r.returncode:
         sys.exit(f'git {" ".join(args)} failed: {(r.stderr or r.stdout).strip()}')
     return r
@@ -112,7 +114,7 @@ def cmd_new(a):
 
 def worktrees(main):
     out, cur = [], {}
-    for line in git(main, 'worktree', 'list', '--porcelain').stdout.splitlines() + ['']:
+    for line in git(main, 'worktree', 'list', '--porcelain', '-z').stdout.split('\0'):
         if not line:
             if cur:
                 out.append(cur)
@@ -180,4 +182,6 @@ def main():
 
 
 if __name__ == '__main__':
+    if os.name == 'nt' and not sys.stdout.isatty():
+        sys.stdout.reconfigure(encoding='utf-8', errors='surrogatepass')
     main()

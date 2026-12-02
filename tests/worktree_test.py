@@ -28,9 +28,13 @@ def git(cwd, *a):
 
 
 def tool(scratch, *a):
-    r = subprocess.run([sys.executable, str(scratch / 'tools' / 'worktree.py'), *a], capture_output=True, text=True)
-    assert r.returncode == 0, f'worktree.py {a}: {r.stdout}{r.stderr}'
-    return r.stdout
+    env = os.environ.copy()
+    if os.name == 'nt':
+        env.pop('PYTHONIOENCODING', None)
+        env['PYTHONUTF8'] = '0'
+    r = subprocess.run([sys.executable, str(scratch / 'tools' / 'worktree.py'), *a], capture_output=True, env=env)
+    assert r.returncode == 0, f'worktree.py {a}: {r.stdout!r}{r.stderr!r}'
+    return os.fsdecode(r.stdout)
 
 
 def markers(main):
@@ -66,7 +70,8 @@ def make_repo(base):
 
 
 def main():
-    base = Path(tempfile.mkdtemp(prefix='wt-test-')).resolve()
+    # The main path can contain a Unicode line separator, even on Windows.
+    base = Path(tempfile.mkdtemp(prefix='wt-test-\u2028-')).resolve()
     try:
         main_dir = make_repo(base)
         check(main_dir, 'setup')
