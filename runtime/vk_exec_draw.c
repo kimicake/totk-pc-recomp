@@ -1335,6 +1335,10 @@ static VkDescriptorBufferInfo zero_info(uint64_t max) {
     return (VkDescriptorBufferInfo){Z.zbuf, 0, max < ZERO_BYTES ? max : ZERO_BYTES};
 }
 
+VkDescriptorBufferInfo vk_exec_zero_uniform(uint64_t bytes) {
+    return zero_info(bytes);
+}
+
 // vk_mem_count, also kept per (class, use) while a graphics build runs (RS).
 static void count_use(VkExecDraw *D, int cls, int use, uint64_t n) {
     vk_mem_count(cls, use, n);
@@ -2872,6 +2876,8 @@ static inline int bi_again(const BiTest *t, const VkExecDirty *dt, int fl, uint8
            (((t->tex[0] & dt->tex[st][0]) | (t->tex[1] & dt->tex[st][1])) != 0);
 }
 
+static VkViewport draw_viewport(VkExec *ex);
+
 static void bind_resources(VkExec *ex, const VkPipeInfo *info, const uint64_t *bgt, const uint64_t *bgb) {
     VkExecDraw *D = ex->draw;
     VkWriteDescriptorSet *w = ex->draw->w;
@@ -2884,7 +2890,8 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info, const uint64_t *b
     int bim = gfx && bgt ? bind_inc_mode() : 0;
     int fl = 0;
     const BiTest *bt = bim ? bi_plan(ex, info, bgt, bgb, &fl) : NULL;
-    int inc = bt != NULL;
+    int rt03 = gfx && vk_rt03_ready && vk_rt03_sun_pending(ex, &D->B.st);
+    int inc = bt != NULL && !rt03;
     VkDescSlot *d = bim ? D->BI.d : ex->draw->d;
     BiMeta *meta = bim ? D->BI.meta : NULL;
     int skip = gfx && bim != 1 ? bind_skip_on() : 0, same = 0, was_valid = D->B.res_valid;
@@ -2901,7 +2908,7 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info, const uint64_t *b
         }
         int fsame = ftrack && frag_sig(ex, frl);
         if (ftrack) fs_count(D, 0);
-        if (same && was_valid && skip == 1) {
+        if (same && was_valid && skip == 1 && !rt03) {
             for (int i = 0; i < D->RS.ncnt && vk_mem_counting; i++) vk_mem_count(D->RS.cnt[i].cls, D->RS.cnt[i].use, D->RS.cnt[i].bytes);
             D->BS.bind_skip++;
             ex->recorded++;
@@ -2909,7 +2916,7 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info, const uint64_t *b
             else D->B.fs_valid = 0;
             return;
         }
-        fcand = fsame && D->B.fs_valid && D->B.ds_last[1] && D->B.ds_last_layout[1] == info->set_layout1 &&
+        fcand = !rt03 && fsame && D->B.fs_valid && D->B.ds_last[1] && D->B.ds_last_layout[1] == info->set_layout1 &&
                 D->DS.n[1] == frl->f.fnd * (uint32_t)sizeof(VkDescSlot);
         D->B.fs_valid = 0;    // until the build below ends
         D->B.res_valid = 0;   // until the build below ends
@@ -2932,6 +2939,9 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info, const uint64_t *b
         for (uint32_t i = 0; i < info->n_bindings; i++) n += info->bindings[i].count ? info->bindings[i].count : 1;
         memcpy(D->BI.old, d, n * sizeof *d), memcpy(D->BI.mold, meta, n * sizeof *meta);
     }
+    VkDescSlot *sun_desc = NULL;
+    uint64_t sun_texture = 0;
+    uint32_t sun_binding = 0, sun_set = 0;
     uint32_t nd = 0;
     // inc: the generations a build in this draw moved (BI_TEX, BI_BUF); per group, a binding was built since it was
     // last read. A kept binding also depends on the generations its build reads: a lookup or resolve of a binding built
@@ -3025,6 +3035,12 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info, const uint64_t *b
                     else h = slot >= 0 && slot < 128 ? ex->tex[st][slot] : 0;
                     BI_CUR(k);
                     tex_info(ex, r, h, img, r->separate, &o[k].image, &locked);
+                    if (rt03 && !img && st == NVN_STAGE_FS && slot == 16) {
+                        sun_desc = &o[k];
+                        sun_texture = h;
+                        sun_binding = i;
+                        sun_set = set_of;
+                    }
                     o[k].w[2] = (uint32_t)o[k].image.imageLayout;   // zero the tail padding
                 }
                 if (locked) vk_texture_unlock();
@@ -3065,6 +3081,17 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info, const uint64_t *b
             else w[i].pTexelBufferView = &bv[nd];
         }
         nd += cnt;
+    }
+    // The composite's filter constants must come from this draw's finished descriptor build.
+    if (sun_desc) {
+        VkImageView view = vk_rt03_sun_view(ex, sun_texture, &D->B.st, draw_viewport(ex));
+        if (view) {
+            sun_desc->image.imageView = view;
+            sun_desc->w[2] = VK_IMAGE_LAYOUT_GENERAL;
+            D->RS.volatile_ = 1;
+            if (meta) meta[sun_desc - d].vol = D->BI.vol[sun_binding] = 1;
+            changed[sun_set] = 1;
+        }
     }
     if (fbuilt) {
         D->RS.frec = 0, D->RS.fvol = D->RS.volatile_;
@@ -3136,7 +3163,7 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info, const uint64_t *b
             uint32_t n = (uint32_t)(nd * sizeof *d);
             int wr = n != D->RS.ckn || memcmp(D->RS.ck, d, n);
             int cn = D->RS.ncnt != D->RS.pncnt || memcmp(D->RS.cnt, D->RS.pcnt, sizeof D->RS.cnt[0] * (size_t)D->RS.ncnt);
-            if (same && was_valid && (wr || cn || D->RS.cmds))
+            if (same && was_valid && !rt03 && (wr || cn || D->RS.cmds))
                 rt_fatal("vk_exec: descriptor build skip check: a draw of program %llu with the inputs of the previous one "
                          "gets %s", (unsigned long long)ex->prog->serial,
                          D->RS.cmds ? "descriptor commands" : wr ? "other writes" : "other census counts");
@@ -3742,8 +3769,10 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
         vk_exec_pass_begin(ex);
         ex->fr.barrier_undone++;
     }
-    const GfxShader *raster_vs = vs;
-    if (vk_dump_armed && vk_dump_geometry_active()) vs = vk_scene_capture_shader(ex, vs, fs);
+    const GfxShader *raster_vs = vs, *capture_vs = vs;
+    int capture = vk_dump_armed && vk_dump_geometry_active();
+    if (capture || vk_rt03_warm) capture_vs = vk_scene_capture_shader(ex, vs, fs);
+    if (capture && !vk_rt03_timing) vs = capture_vs;
     uint32_t fbl = feedback_prepare(ex, fs);
     uint8_t fb = (uint8_t)((fbl & 0xff ? 1 : 0) | (fbl & 0x100 ? 2 : 0)), dmw = (uint8_t)(nvn_depth_minus_w() != 0);
     // TOTK_BIND_INC: the pipeline memo's state is this draw's when pipe was not written since the memo's state was built
@@ -3769,6 +3798,24 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
         if (pg_hit) {   // check
             D->BC.checked++;
             if (memcmp(&s, &D->PM.s, sizeof s)) bi_mismatch(ex, BIM_PIPE, "pipeline memo: state differs from the memo its generation matched");
+        }
+    }
+    const VkPipeInfo *capture_info = NULL;
+    VkPipeline capture_pipe = VK_NULL_HANDLE;
+    if (vk_rt03_timing && capture_vs != raster_vs) {
+        VkPipeState variant = *sp;
+        variant.vs = capture_vs;
+        // A timing capture uses only completed variants. Pending draws take the regular raster path.
+        if (vk_rt03_warm) {
+            vk_pipeline_graphics_capture(&variant, NULL, 1);
+        } else {
+            capture_pipe = vk_pipeline_graphics_capture(&variant, &capture_info, 0);
+            if (capture_pipe) {
+                s = variant;
+                sp = &s;
+                vs = capture_vs;
+                pg_hit = D->B.st_pm = 0;
+            }
         }
     }
     // barrier_merge: a read of a target this draw does not write, made after a merged Barrier, ends the pass; nothing of
@@ -3809,7 +3856,13 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     int pg_take = pg_hit && pg == 1;   // the memo's pipeline without building or comparing the state
     if (!pg_take && pipe_memo_on() && !(D->PM.valid && MX_EQ(&D->PM.s, &s, sizeof s)))
         pc = &D->PC[nvn_hm_hash(&s, sizeof s) & (PC_N - 1)];
-    if (pg_take) {
+    if (capture_pipe) {
+        info = capture_info, pending = 0;
+        p = capture_pipe;
+        // Draw diagnostics read the actual uniform bindings through this memo.
+        D->PM.valid = 1;
+        MX_CPY(&D->PM.s, &s, sizeof s), D->PM.info = info, D->PM.gen = pgen;
+    } else if (pg_take) {
         info = D->PM.info, pending = 0;
         p = __atomic_load_n(&info->pipeline, __ATOMIC_ACQUIRE);
     } else if (pipe_memo_on() && (!pc || (pc->info && MX_EQ(&pc->s, &s, sizeof s)))) {
@@ -4764,27 +4817,43 @@ static int restart_for(const VkExec *ex, int prim, int itype) {
     return 0;
 }
 
-// Keep only the uniform bytes from the snapshot actually bound for this draw. An overlay or live binding
-// can contain different bytes at replay completion and is ineligible for this diagnostic.
-static const uint8_t *capture_uniform(VkExec *ex, int slot, uint64_t bytes) {
+VkDescriptorBufferInfo vk_exec_uniform_descriptor(VkExec *ex, int gfx_stage, int slot, uint64_t bytes) {
     const VkPipeInfo *info = ex->draw->PM.info;
-    if (!info || !ex->draw->PM.valid) return NULL;
-    const VkDescSlot *descs = bind_inc_mode() ? ex->draw->BI.d : ex->draw->d;
-    uint32_t index = 0;
-    for (uint32_t i = 0; i < info->n_bindings; ++i) {
-        const VkPipeBinding *binding = &info->bindings[i];
-        uint32_t count = binding->count ? binding->count : 1;
-        if (binding->stage == GFX_STAGE_VS && binding->kind == GFX_RES_UBO && binding->res &&
-            slot >= binding->res->slot && slot - binding->res->slot < (int)count) {
-            const VkDescriptorBufferInfo got = descs[index + slot - binding->res->slot].buffer;
-            uint64_t address = ex->ubo[NVN_STAGE_VS][slot - 3].addr;
-            VkDescriptorBufferInfo snapshot;
-            if (got.range >= bytes && vk_usnap_find(address, bytes, UINT32_MAX, LIM.ubo_align, &snapshot) &&
-                got.buffer == snapshot.buffer && got.offset == snapshot.offset)
-                return vk_usnap_bytes(address, bytes);
-            return NULL;
+    if (info && ex->draw->PM.valid) {
+        const VkDescSlot *descs = bind_inc_mode() ? ex->draw->BI.d : ex->draw->d;
+        uint32_t index = 0;
+        for (uint32_t i = 0; i < info->n_bindings; ++i) {
+            const VkPipeBinding *binding = &info->bindings[i];
+            uint32_t count = binding->count ? binding->count : 1;
+            if (binding->stage == gfx_stage && binding->kind == GFX_RES_UBO && binding->res &&
+                slot >= binding->res->slot && slot - binding->res->slot < (int)count) {
+                const VkDescriptorBufferInfo got = descs[index + slot - binding->res->slot].buffer;
+                if (got.buffer != Z.zbuf && got.range >= bytes) return got;
+                break;
+            }
+            index += count;
         }
-        index += count;
+    }
+    return (VkDescriptorBufferInfo){0};
+}
+
+// Inspect only the memory actually bound for the draw. An RT03 light block can use a host-written
+// transient slice when the replay merged inline uniform updates.
+const uint8_t *vk_exec_bound_uniform(VkExec *ex, int gfx_stage, int slot, uint64_t bytes, int allow_scratch) {
+    const VkDescriptorBufferInfo got = vk_exec_uniform_descriptor(ex, gfx_stage, slot, bytes);
+    if (!got.buffer) return NULL;
+    const uint64_t address = ex->ubo[nvn_stage_of(gfx_stage)][slot - 3].addr;
+    VkDescriptorBufferInfo snapshot;
+    if (vk_usnap_find(address, bytes, UINT32_MAX, LIM.ubo_align, &snapshot) &&
+        got.buffer == snapshot.buffer && got.offset == snapshot.offset)
+        return vk_usnap_bytes(address, bytes);
+    const CbRes *resources = ex->draw->cur;
+    if (allow_scratch && resources) {
+        for (int n = 0; n < resources->nchunks; n++) {
+            const Chunk *chunk = &resources->chunks[n];
+            if (got.buffer == chunk->buf && got.offset <= chunk->used && bytes <= chunk->used - got.offset)
+                return chunk->map + got.offset;
+        }
     }
     return NULL;
 }
@@ -4845,12 +4914,13 @@ static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
         VK_MEM_BOUND(sp);
     }
     int family = geometry ? vk_scene_capture_family(ex, D->B.st.vs) : 0;
-    int captured = family && vk_scene_capture_begin(ex, &D->B.st, d, family, capture_vertex_range(D),
-                                                    draw_viewport(ex), capture_uniform(ex, 4, 224), capture_uniform(ex, 7, 64));
-    vkCmdDrawIndexed(ex->cb, (uint32_t)d->count, d->instances > 0 ? (uint32_t)d->instances : 1, 0, d->base_vertex,
-                     (uint32_t)d->base_instance);
-    ex->recorded++;
-    if (captured) vk_scene_capture_end(ex);
+    if (!family || !vk_scene_capture_draw(ex, &D->B.st, d, family, capture_vertex_range(D),
+                                          draw_viewport(ex), vk_exec_bound_uniform(ex, GFX_STAGE_VS, 4, 224, 0),
+                                          vk_exec_bound_uniform(ex, GFX_STAGE_VS, 7, 64, 0))) {
+        vkCmdDrawIndexed(ex->cb, (uint32_t)d->count, d->instances > 0 ? (uint32_t)d->instances : 1, 0, d->base_vertex,
+                         (uint32_t)d->base_instance);
+        ex->recorded++;
+    }
     if (d->itype != NVN_INDEX_TYPE_UNSIGNED_BYTE) mvobj_draw(ex, d, sp.buffer, sp.offset);
 }
 

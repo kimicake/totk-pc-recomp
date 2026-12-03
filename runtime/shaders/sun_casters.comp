@@ -1,0 +1,42 @@
+#version 450
+// Expand the current replay's shadow-cascade transform-feedback positions for the triangle build.
+layout(local_size_x = 64) in;
+
+struct Caster {
+    mat4 clip_from_world_rows;
+    uvec4 range;   // first output triangle, output capacity, source vec4 offset, byte counter index
+};
+layout(std430, binding = 0) readonly buffer Feedback { uvec4 words[]; } source;
+layout(std430, binding = 1) readonly buffer Casters { Caster draw[]; } caster;
+layout(std430, binding = 2) writeonly buffer Vertices { vec4 position[]; } target;
+layout(push_constant) uniform Scene {
+    vec4 eye;
+    uint draws;
+    uint triangles;
+} scene;
+
+void main() {
+    uint triangle = gl_GlobalInvocationID.x;
+    if (triangle >= scene.triangles) return;
+    uint first = 0, last = scene.draws;
+    while (first + 1 < last) {
+        uint middle = (first + last) >> 1;
+        if (caster.draw[middle].range.x > triangle) last = middle;
+        else first = middle;
+    }
+    Caster d = caster.draw[first];
+    uint local_triangle = triangle - d.range.x;
+    uint available = min(source.words[d.range.w / 4][d.range.w % 4] / 48, d.range.y);
+    vec3 vertices[3];
+    bool valid = local_triangle < available;
+    if (valid) {
+        mat4 world = inverse(transpose(d.clip_from_world_rows));
+        for (uint i = 0; i < 3; i++) {
+            vec4 p = world * uintBitsToFloat(source.words[d.range.z + local_triangle * 3 + i]);
+            vertices[i] = p.xyz / p.w - scene.eye.xyz;
+            valid = valid && !any(isnan(vertices[i])) && all(lessThan(abs(vertices[i]), vec3(100000.0)));
+        }
+    }
+    for (uint i = 0; i < 3; i++)
+        target.position[triangle * 3 + i] = valid ? vec4(vertices[i], 0.0) : vec4(0.0);
+}

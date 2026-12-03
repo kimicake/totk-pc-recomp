@@ -2329,8 +2329,8 @@ static void promote(Pipe *p) {
     }
 }
 
-// Enters a missing pipeline: built here (mode 0), or queued for a draw (1) or for the prebuild (2). Failures are
-// entered too. *queued: 1 when a job owns it. Caller holds P.lock.
+// Enters a missing pipeline: built here (mode 0), or queued for a draw (1) or for the prebuild (2).
+// Capture warming (3) queues without a synchronous fallback. *queued: 1 when a job owns it. Caller holds P.lock.
 static Pipe *pipe_miss(const VkPipeState *s, const GKey *k, uint64_t h, int mode, int *queued) {
     *queued = 0;
     const char *why = NULL;
@@ -2352,8 +2352,9 @@ static Pipe *pipe_miss(const VkPipeState *s, const GKey *k, uint64_t h, int mode
     Job *j = NULL;
     if (!why && mode && workers_start() && (j = calloc(1, sizeof *j))) {
         *j = (Job){.l = l, .fs_off = span - 1, .low = mode == 2, .prebuild = mode == 2, .worker = -1, .s = *s, .k = *k};
-    } else if (!why && !(pipe = create_graphics(s, k, l, span - 1))) {
-        why = "pipeline creation failed";
+    } else if (!why) {
+        if (mode == 3) return NULL;
+        if (!(pipe = create_graphics(s, k, l, span - 1))) why = "pipeline creation failed";
     }
     if (why) {
         P.stats.failures++;
@@ -2542,6 +2543,22 @@ VkPipeline vk_pipeline_graphics(const VkPipeState *s, const VkPipeInfo **info) {
 
 VkPipeline vk_pipeline_graphics_async(const VkPipeState *s, const VkPipeInfo **info, int *pending, uint32_t wait_ms) {
     return graphics(s, info, A.on, pending, wait_ms);
+}
+
+VkPipeline vk_pipeline_graphics_capture(const VkPipeState *s, const VkPipeInfo **info, int warm) {
+    if (info) *info = NULL;
+    if (!A.on || !s->vs || !ensure_init()) return VK_NULL_HANDLE;
+    GKey k;
+    gkey_fill(s, &k);
+    uint64_t h = key_hash(&k, sizeof k);
+    plat_mutex_lock(&P.lock);
+    Pipe *p = pipe_find(&k, sizeof k, h);
+    int queued;
+    if (!p && warm) p = pipe_miss(s, &k, h, 3, &queued);
+    VkPipeline pipe = p ? p->info.pipeline : VK_NULL_HANDLE;
+    if (pipe && info) *info = &p->info;
+    plat_mutex_unlock(&P.lock);
+    return pipe;
 }
 
 // ---- boot prewarm from the key file (comment at "pipeline keys")

@@ -689,3 +689,4 @@
 # wb_fence_limit = 65536
 
 # RT02 developer capture is enabled through TOTK_DUMP_RT02 in the environment. See docs/settings.md.
+# RT03 developer capture uses TOTK_DUMP_RT03 and TOTK_RT03_SHADOWS in the environment.

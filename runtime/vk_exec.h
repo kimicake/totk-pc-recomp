@@ -298,17 +298,50 @@ void vk_dump_geometry_prepare(void);
 int vk_dump_geometry_active(void);
 uint32_t *vk_scene_xfb_spirv(const uint32_t *words, size_t count, size_t *patched_count);
 int vk_scene_capture_supported(void);
-int vk_scene_capture_allocate(void);
+int vk_scene_capture_allocate(int sun_shadow);
 const GfxShader *vk_scene_capture_shader(const VkExec *ex, const GfxShader *vs, const GfxShader *fs);
 int vk_scene_capture_family(const VkExec *ex, const GfxShader *shader);
 typedef enum { VK_SCENE_RANGE, VK_SCENE_INDIRECT, VK_SCENE_NON_INDEXED } VkSceneReject;
 void vk_scene_capture_skip(const VkExec *ex, VkSceneReject reason);
-int vk_scene_capture_begin(VkExec *ex, const VkPipeState *state, const p_draw_idx *draw, int family,
+int vk_scene_capture_draw(VkExec *ex, const VkPipeState *state, const p_draw_idx *draw, int family,
                            VkDeviceSize vertex_bytes, VkViewport viewport,
                            const uint8_t *camera, const uint8_t *object);
-void vk_scene_capture_end(VkExec *ex);
 int vk_scene_capture_pass_end(VkExec *ex, unsigned pass);
 void vk_scene_capture_finish(const char *directory);
+
+#define VK_SUN_MAX_DRAWS 1024u
+#define VK_SUN_MAX_TRIANGLES 262144u
+typedef struct {
+    float clip_from_world_rows[16];
+    uint32_t range[4];
+} VkSunCaster;
+typedef struct {
+    float projection[4], clip_depth[4], world_from_view[3][4], sun[4];
+} VkSunReceiverParams;
+int vk_sun_shadow_prepare(void);
+int vk_sun_shadow_mode_prepare(void);
+int vk_sun_shadow_copy_mode(VkExec *ex, const VkDescriptorBufferInfo *source);
+void vk_sun_shadow_copy_filter(VkExec *ex, const VkDescriptorBufferInfo *lighting, const VkDescriptorBufferInfo *camera);
+void vk_sun_shadow_save_mode(const char *directory);
+VkImageView vk_sun_shadow_record(VkExec *ex, const VkSunCaster *caster, uint32_t draws, uint32_t triangles,
+                                VkBuffer feedback, VkDeviceSize feedback_bytes, const float eye[4], const VkSunReceiverParams *params,
+                                const VkTexImage *device, const VkTexImage *linear, const VkTexImage *light);
+VkImage vk_sun_shadow_image(int status);
+VkImageView vk_sun_shadow_status(void);
+void vk_sun_shadow_release(void);
+VkImageView vk_scene_capture_sun(VkExec *ex, const float *c4, const VkTexImage *device,
+                                 const VkTexImage *linear, const VkTexImage *light);
+extern int vk_rt03_ready, vk_rt03_timing, vk_rt03_warm;
+int vk_rt03_sun_pending(const VkExec *ex, const VkPipeState *state);
+VkImageView vk_rt03_sun_view(VkExec *ex, uint64_t texture, const VkPipeState *state, VkViewport viewport);
+typedef struct {
+    VkImageView material, guides[3];   // half depth, half normal guide, full normal
+    VkDescriptorBufferInfo lighting, camera;
+} VkRt03Contact;
+VkImageView vk_rt03_contact(const VkExec *ex, const VkExecJob *job, VkRt03Contact *contact);
+VkDescriptorBufferInfo vk_exec_zero_uniform(uint64_t bytes);
+VkDescriptorBufferInfo vk_exec_uniform_descriptor(VkExec *ex, int gfx_stage, int slot, uint64_t bytes);
+const uint8_t *vk_exec_bound_uniform(VkExec *ex, int gfx_stage, int slot, uint64_t bytes, int allow_scratch);
 void vk_dump_draw(VkExec *ex, const VkPipeState *s, VkPipeline p, const VkPipeInfo *info);   // after a draw's binds
 void vk_dump_dispatch(VkExec *ex, const GfxShader *cs, VkPipeline p, const VkPipeInfo *info, const p_dispatch *d);
 void vk_dump_copy(VkExec *ex, uint32_t op, const void *payload);   // before a copy or texture clear is replayed

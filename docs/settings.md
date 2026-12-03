@@ -74,6 +74,8 @@ Many rows below are developer tools that only act together with another setting 
 
 `TOTK_DUMP_RT02=<world milliseconds>` captures a bounded terrain and rigid-mesh diagnostic after a save loads. It requires ray queries, transform feedback and the settings described in the [RT02 stage](ray-tracing/stages/RT02-static-scene.md). The runtime creates a process-specific output folder under `build/rt02` by default. Set `TOTK_DUMP_DIR` to a new subdirectory of the same build root to choose a name. The path within `build/` must use real directories because the capture contains game data.
 
+`TOTK_DUMP_RT03=<world milliseconds>` selects a directional-shadow diagnostic frame with the same requirements and output path rules as RT02. It adds the lighting draw's camera and sunlight constants and its full-resolution depth inputs. Set `TOTK_RT03_SHADOWS=1` to request the experimental direct sunlight correction for the selected frame. Set `TOTK_RT03_TIMING=1` with the correction enabled to skip the diagnostic exports and readback wait during a quiet timing run. See the [RT03 stage](ray-tracing/stages/RT03-directional-shadows.md) for the supported configurations and mask viewer.
+
 ## Automated tests and test hooks
 
 | Setting | What it does | Effect of changing it | Safety |

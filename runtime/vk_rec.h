@@ -57,6 +57,10 @@ void rec_blend_equation(PFN_vkCmdSetColorBlendEquationEXT fn, VkCommandBuffer cb
                         const VkColorBlendEquationEXT *v);
 void rec_write_mask(PFN_vkCmdSetColorWriteMaskEXT fn, VkCommandBuffer cb, uint32_t first, uint32_t n,
                     const VkColorComponentFlags *v);
+void rec_draw_indexed_xfb(VkCommandBuffer cb, PFN_vkCmdBindTransformFeedbackBuffersEXT bind,
+                          PFN_vkCmdBeginTransformFeedbackEXT begin, PFN_vkCmdEndTransformFeedbackEXT end,
+                          VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, VkDeviceSize counter,
+                          VkDrawIndexedIndirectCommand draw);
 // A pass mark (vk_crumbs.c vk_pass_mark_cmd: a buffer marker and a checkpoint), in order with the commands around it.
 void rec_pass_mark(VkCommandBuffer cb, uint32_t id, int end);
 

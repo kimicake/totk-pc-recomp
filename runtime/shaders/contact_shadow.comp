@@ -8,13 +8,24 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D lin_depth;                // the game's linear depth: view distance / far
 layout(binding = 1, r11f_g11f_b10f) uniform image2D scene;      // the lit scene colour, darkened in place
 layout(binding = 2) uniform sampler2D sun_vis;                  // half-resolution lighting: alpha is sun visibility
+layout(binding = 3) uniform sampler2D ray_status;               // validity, ray visibility, raster visibility, blocker range
+layout(binding = 4) uniform sampler2D light_material;           // D16 mask of the direct-light composite materials
+layout(binding = 5) uniform sampler2D half_depth;
+layout(binding = 6) uniform sampler2D half_guide;
+layout(binding = 7) uniform sampler2D surface_normal;
+layout(std140, binding = 8) uniform CompositeLight {
+    vec4 values[20];
+} composite;
+layout(std140, binding = 9) uniform CompositeCamera {
+    vec4 values[19];
+} camera;
 
 layout(push_constant) uniform Params {
     vec4 proj;    // projection x scale, y scale, far plane, strength (0..1)
     vec4 light;   // view-space direction toward the sun (xyz), march length in metres at 10 m (w)
     vec4 size;    // width, height, 1/width, 1/height
-    vec4 opt;     // x: debug (1: the shadow factor as grey, 2: the sun visibility), y: 1 with sun_vis bound
-} pc;
+    vec4 opt;     // debug view, sun_vis bound, RT03 textures bound, RT03 near plane
+ } pc;
 
 vec3 view_pos(vec2 uv, float z) {   // z: distance in front of the camera
     vec2 ndc = uv * 2.0 - 1.0;
@@ -51,6 +62,63 @@ vec3 normal_at(ivec2 px, vec3 p) {
     return dot(n, p) > 0.0 ? -n : n;
 }
 
+vec3 ray_view_pos(ivec2 pixel, float linear) {
+    float z = fma(linear, pc.proj.z - pc.opt.w, pc.opt.w);
+    return view_pos((vec2(pixel) + .5) * pc.size.zw, z);
+}
+
+bool same_ray_blocker(ivec2 tap, float depth, vec3 screen_hit, float tolerance) {
+    vec4 ray = texelFetch(ray_status, tap, 0);
+    // The ray must have won the alpha minimum and found a blocker inside the contact range.
+    if (ray.r < .99 || ray.g >= ray.b || ray.a >= 1.0) return false;
+    ivec2 receiver = tap * 2 + 1;
+    float receiver_material = texelFetch(light_material, receiver, 0).r;
+    float receiver_depth = texelFetch(lin_depth, receiver, 0).r;
+    if (abs(receiver_material - .5) >= 1.0 / 65535.0 ||
+        abs(receiver_depth - depth) * pc.proj.z >= max(.03, .02 * depth * pc.proj.z))
+        return false;
+
+    vec3 ray_hit = ray_view_pos(receiver, receiver_depth) + pc.light.xyz * (2.0 * ray.a);
+    return length(ray_hit - screen_hit) <= tolerance;
+}
+
+float duplicate_coverage(ivec2 pixel, float depth, ivec2 blocker, float blocker_depth, float step_len) {
+    if (abs(texelFetch(light_material, pixel, 0).r - .5) >= 1.0 / 65535.0) return 0.0;
+    vec2 uv = (vec2(pixel) + .5) * pc.size.zw;
+    float d = textureGather(lin_depth, uv).w;
+    float depth_scale = camera.values[16].x;
+    float filter_radius = camera.values[17].y;
+    float z = fma(d, depth_scale, camera.values[14].x);
+    vec2 normal = texelFetch(surface_normal, pixel, 0).rg;
+    float normal_z = fma(fma(normal.y, normal.y, normal.x * normal.x), -2.0, 1.0);
+    vec4 depth_error = abs(textureGather(half_depth, uv) - d);
+    vec4 guide_error = abs(fma(vec4(normal_z), vec4(-.5), textureGather(half_guide, uv)) - .5);
+    vec4 error = fma(depth_error * (depth_scale / (z * filter_radius)), vec4(2),
+                     guide_error * composite.values[19].w);
+    float x = (error.x - error.z) + (error.w - error.y);
+    float y = -(error.x - error.z) + (error.w - error.y);
+    vec2 phase = fract((vec2(pixel) + .5) * .5 + .5);
+    vec2 offset = clamp(phase + vec2(x, y), vec2(0), vec2(1)) - phase;
+    vec2 sample_uv = fma(offset, 2.0 * camera.values[18].zw, uv);
+    ivec2 ray_size = textureSize(ray_status, 0);
+    vec2 sample_texel = sample_uv * vec2(ray_size) - .5;
+    vec2 f = fract(sample_texel);
+    ivec2 base = ivec2(floor(sample_texel)), last = ray_size - 1;
+    vec3 screen_hit = ray_view_pos(blocker, blocker_depth);
+    vec2 footprint = -2.0 * screen_hit.z * pc.size.zw / pc.proj.xy;
+    // Compare within one depth pixel and half a march step, allowing for ray bias and quantization.
+    float tolerance = .04 + length(footprint) + .5 * step_len;
+    float coverage = 0.0;
+    for (int j = 0; j <= 1; j++)
+        for (int i = 0; i <= 1; i++) {
+            vec2 w = mix(1.0 - f, f, bvec2(i != 0, j != 0));
+            ivec2 tap = clamp(base + ivec2(i, j), ivec2(0), last);
+            if (w.x * w.y > 0.0 && same_ray_blocker(tap, depth, screen_hit, tolerance))
+                coverage += w.x * w.y;
+        }
+    return clamp(coverage, 0.0, 1.0);
+}
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= int(pc.size.x) || px.y >= int(pc.size.y)) return;
@@ -85,10 +153,13 @@ void main() {
         if (q.z >= -0.05) break;
         vec2 quv = to_uv(q);
         if (any(lessThan(quv, vec2(0.0))) || any(greaterThan(quv, vec2(1.0)))) break;
-        float sz = texelFetch(lin_depth, ivec2(quv * pc.size.xy), 0).x * pc.proj.z;
-        float delta = -q.z - sz;   // how far the scene at that pixel is in front of the ray point
+        ivec2 blocker = ivec2(quv * pc.size.xy);
+        float blocker_depth = texelFetch(lin_depth, blocker, 0).x;
+        float delta = -q.z - blocker_depth * pc.proj.z;   // how far the scene at that pixel is in front of the ray point
         if (delta > 0.02 + z * 0.002 && delta < thick) {
             occ = 1.0 - float(i) / float(STEPS);   // a hit close to the pixel shadows more than one at the end
+            if (pc.opt.z > .5 && pc.opt.x < .5)
+                occ *= 1.0 - duplicate_coverage(px, d, blocker, blocker_depth, step_len);
             break;
         }
     }

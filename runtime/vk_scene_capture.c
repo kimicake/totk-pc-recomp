@@ -1,4 +1,5 @@
 // Bounded RT02 frame capture. The original draw writes its pre-clip triangles into a separate buffer.
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -122,10 +123,11 @@ int vk_scene_capture_supported(void) {
            feedback.maxTransformFeedbackBufferDataSize >= 16 && feedback.maxTransformFeedbackStreamDataSize >= 16;
 }
 
-int vk_scene_capture_allocate(void) {
+int vk_scene_capture_allocate(int sun_shadow) {
     if (capture.buffer) return 1;
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = POSITION_BYTES + DRAW_LIMIT * 4,
-        .usage = VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT};
+        .usage = VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT |
+                 (sun_shadow ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0)};
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO,
         .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
     VmaAllocationInfo info;
@@ -213,7 +215,7 @@ static int capture_position_valid(va_st attribute, const VkPipeState *state, int
     return first + width <= vertex_bytes;
 }
 
-int vk_scene_capture_begin(VkExec *ex, const VkPipeState *state, const p_draw_idx *draw, int family,
+int vk_scene_capture_draw(VkExec *ex, const VkPipeState *state, const p_draw_idx *draw, int family,
                            VkDeviceSize vertex_bytes, VkViewport viewport,
                            const uint8_t *camera, const uint8_t *object) {
     uint64_t hash = capture.shader[family - 1].hash;
@@ -249,20 +251,13 @@ int vk_scene_capture_begin(VkExec *ex, const VkPipeState *state, const p_draw_id
     memcpy(record->camera, camera, sizeof record->camera);
     if (object) memcpy(record->object, object, sizeof record->object);
 
-    // The recorder owns the command buffer until all earlier Vulkan calls have returned.
-    rec_drain();
-    capture.bind(ex->cb, 0, 1, &capture.buffer, &capture.used, &size);
-    capture.begin(ex->cb, 0, 0, NULL, NULL);
-    capture.used += size;
-    ex->recorded += 2;
-    return 1;
-}
-
-void vk_scene_capture_end(VkExec *ex) {
     VkDeviceSize counter = POSITION_BYTES + (capture.draws - 1) * sizeof(uint32_t);
-    rec_drain();
-    capture.end(ex->cb, 0, 1, &capture.buffer, &counter);
-    ex->recorded++;
+    rec_draw_indexed_xfb(ex->cb, capture.bind, capture.begin, capture.end, capture.buffer, capture.used, size, counter,
+                         (VkDrawIndexedIndirectCommand){(uint32_t)draw->count, 1, 0, draw->base_vertex,
+                                                        (uint32_t)draw->base_instance});
+    capture.used += size;
+    ex->recorded += 4;
+    return 1;
 }
 
 int vk_scene_capture_pass_end(VkExec *ex, unsigned pass) {
@@ -277,6 +272,82 @@ int vk_scene_capture_pass_end(VkExec *ex, unsigned pass) {
     vkCmdPipelineBarrier2(ex->cb, &dep);
     ex->recorded++;
     return 1;
+}
+
+static float sun_dot(const float *a, const float *b) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+VkImageView vk_scene_capture_sun(VkExec *ex, const float *c4, const VkTexImage *device,
+                                 const VkTexImage *linear, const VkTexImage *light) {
+    if (!capture.buffer || !capture.draws || !capture.synced) {
+        rt_log("rt03: caster capture unavailable: %u recorded draws, %u synchronized",
+               capture.draws, capture.synced);
+        return VK_NULL_HANDLE;
+    }
+    for (unsigned i = 0; i < 45 * 4; i++)
+        if (!isfinite(c4[i])) return VK_NULL_HANDLE;
+    const float *proj = c4 + 7 * 4, *range = c4 + 14 * 4, *direction = c4 + 44 * 4;
+    if (!(proj[0] > 0 && proj[5] > 0 && range[0] > 0 && range[0] < range[1]) ||
+        proj[1] || proj[2] || proj[3] || proj[4] || proj[6] || proj[7] ||
+        proj[8] || proj[9] || proj[12] || proj[13] || proj[14] != -1 || proj[15])
+        return VK_NULL_HANDLE;
+    float length = sqrtf(sun_dot(direction, direction));
+    if (!(length > 1e-6f)) return VK_NULL_HANDLE;
+    VkSunReceiverParams params = {.projection = {proj[0], proj[5], range[0], range[1]},
+                                  .clip_depth = {proj[10], proj[11], proj[14], proj[15]}};
+    float eye[4] = {0}, world_sun[3];
+    for (unsigned j = 0; j < 3; j++) params.sun[j] = -direction[j] / length;
+    for (unsigned i = 0; i < 3; i++) {
+        float *row = params.world_from_view[i];
+        for (unsigned j = 0; j < 3; j++) row[j] = c4[j * 4 + i];
+        if (fabsf(sun_dot(row, row) - 1) > 1e-4f ||
+            (i && fabsf(sun_dot(row, params.world_from_view[i - 1])) > 1e-4f) ||
+            (i == 2 && fabsf(sun_dot(row, params.world_from_view[0])) > 1e-4f))
+            return VK_NULL_HANDLE;
+        eye[i] = -row[0] * c4[3] - row[1] * c4[7] - row[2] * c4[11];
+        world_sun[i] = sun_dot(row, params.sun);
+    }
+    if (!(world_sun[1] > 0)) return VK_NULL_HANDLE;
+    VkSunCaster casters[VK_SUN_MAX_DRAWS];
+    uint32_t draws = 0, triangles = 0, omitted = capture.budget;
+    int matched_camera = 0;
+    for (unsigned i = 0; i < capture.synced; i++) {
+        const SceneDraw *d = &capture.draw[i];
+        if (d->fence != ex->fence) continue;
+        if (d->width == 1600 && d->height == 896 && d->minus_w && d->viewport.x == 0 &&
+            d->viewport.y == 896 && d->viewport.width == 1600 && d->viewport.height == -896 &&
+            d->viewport.minDepth == 0 && d->viewport.maxDepth == 1 &&
+            !memcmp(d->camera, c4, 12 * sizeof(float)) && !memcmp(d->camera + 28, proj, 16 * sizeof(float)))
+            matched_camera = 1;
+        if (d->width != 800 || d->height != 800) continue;
+        if (!(sun_dot(d->camera + 8, world_sun) > .9998f)) {
+            rt_log("rt03: caster and receiver sunlight directions differ");
+            return VK_NULL_HANDLE;
+        }
+        uint32_t count = (uint32_t)(d->capacity / 48);
+        if (!count) continue;
+        if (count > VK_SUN_MAX_TRIANGLES - triangles) {
+            omitted++;
+            continue;
+        }
+        VkSunCaster *caster = &casters[draws++];
+        memcpy(caster->clip_from_world_rows, d->camera + 12, sizeof caster->clip_from_world_rows);
+        caster->range[0] = triangles;
+        caster->range[1] = count;
+        caster->range[2] = (uint32_t)(d->offset / 16);
+        caster->range[3] = POSITION_BYTES / 4 + i;
+        triangles += count;
+    }
+    if (!matched_camera || !draws) {
+        rt_log("rt03: caster capture has %u sunlight draws and %s matching receiver camera",
+               draws, matched_camera ? "a" : "no");
+        return VK_NULL_HANDLE;
+    }
+    // A bounded set of proven opaque casters can only add shadow. Rays with no hit keep the raster visibility.
+    if (omitted) rt_log("rt03: %u over-budget draws omitted from the bounded caster set", omitted);
+    return vk_sun_shadow_record(ex, casters, draws, triangles, capture.buffer, POSITION_BYTES + DRAW_LIMIT * 4,
+                                eye, &params, device, linear, light);
 }
 
 static int write_bytes(const char *path, const void *bytes, size_t count) {
@@ -322,6 +393,7 @@ static int write_capture(const char *directory) {
 }
 
 void vk_scene_capture_finish(const char *directory) {
+    vk_sun_shadow_release();
     if (!capture.buffer) return;
     if (directory) {
         int ok = capture.synced == capture.draws &&

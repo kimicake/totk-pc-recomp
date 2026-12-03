@@ -58,6 +58,14 @@ int vk_contact_strength(void) {
     return C.strength;
 }
 
+enum { FILTER_BINDING = 8, CAMERA_BINDING, CONTACT_BINDINGS };
+
+static VkDescriptorType contact_binding_type(unsigned binding) {
+    if (binding == 1) return VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    if (binding >= FILTER_BINDING) return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    return VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+}
+
 static int init(VkCtx *c) {
     C.tried = 1;
     vk_contact_strength();
@@ -65,16 +73,12 @@ static int init(VkCtx *c) {
     const char *e = cfg_get("TOTK_CONTACT_DEBUG");   // 1: the contact shadow factor in grey, 2: the sun visibility
     C.debug = e ? atoi(e) : 0;
     C.push = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(c->device, "vkCmdPushDescriptorSetKHR");
-    VkDescriptorSetLayoutBinding b[3] = {
-        {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1,
-         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
-        {.binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1,
-         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
-        {.binding = 2, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1,
-         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT}};
+    VkDescriptorSetLayoutBinding b[CONTACT_BINDINGS];
+    for (unsigned i = 0; i < CONTACT_BINDINGS; i++)
+        b[i] = (VkDescriptorSetLayoutBinding){i, contact_binding_type(i), 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
     VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                            .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
-                                           .bindingCount = 3, .pBindings = b};
+                                           .bindingCount = CONTACT_BINDINGS, .pBindings = b};
     VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 64};
     VkPipelineLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
                                      .pSetLayouts = &C.dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
@@ -176,7 +180,7 @@ int vk_contact_plan(const VkExec *ex, int pass, VkExecJob *j) {
                      .pc = {px, py, zfar, (float)C.strength / 100.0f,
                             lx / ll, ly / ll, lz / ll, 0.6f,
                             w, h, 1.0f / w, 1.0f / h,
-                            0, 0, 0, 0}};
+                            0, 0, 0, u[14 * 4]}};
     return 1;
 }
 
@@ -197,26 +201,35 @@ void vk_contact_exec(VkExec *ex, const VkExecJob *j) {
     vk_exec_barrier(ex);
     VkCommandBuffer cb = ex->cb;
     float pcv[16];
-    memcpy(pcv, j->pc, sizeof pcv);
+    memcpy(pcv, j->pc, sizeof j->pc);
     pcv[12] = (float)C.debug;
     pcv[13] = sun ? 1.0f : 0.0f;
+    VkRt03Contact filter = {0};
+    VkImageView ray = vk_rt03_ready && sun ? vk_rt03_contact(ex, j, &filter) : VK_NULL_HANDLE;
+    pcv[14] = ray ? 1.0f : 0.0f;
+    if (ray && !C.debug) rt_log("rt03: contact march matches the composite's filtered blocker coverage");
     if (!C.logged) {
         C.logged = 1;
         rt_log("vk: contact shadows on a %ux%u scene, sun toward %.3f %.3f %.3f (view space), far %g; %s", j->scene.width,
                j->scene.height, pcv[4], pcv[5], pcv[6], pcv[2],
                sun ? "sunlit pixels only" : "no sun visibility found: every pixel");
     }
-    VkDescriptorImageInfo ii = {C.sampler, in, VK_IMAGE_LAYOUT_GENERAL}, oi = {VK_NULL_HANDLE, out, VK_IMAGE_LAYOUT_GENERAL},
-                          si = {C.sampler, sun ? sun : in, VK_IMAGE_LAYOUT_GENERAL};   // not read without a sun view
-    VkWriteDescriptorSet w[3] = {
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,
-         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1,
-         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &oi},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1,
-         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &si}};
+    VkImageView views[FILTER_BINDING] = {in, out, sun ? sun : in, ray ? ray : in, ray ? filter.material : in,
+        ray ? filter.guides[0] : in, ray ? filter.guides[1] : in, ray ? filter.guides[2] : in};
+    VkDescriptorImageInfo images[FILTER_BINDING];
+    VkWriteDescriptorSet w[CONTACT_BINDINGS];
+    for (unsigned i = 0; i < FILTER_BINDING; i++) {
+        images[i] = (VkDescriptorImageInfo){i == 1 ? VK_NULL_HANDLE : C.sampler, views[i], VK_IMAGE_LAYOUT_GENERAL};
+        w[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = i,
+            .descriptorCount = 1, .descriptorType = contact_binding_type(i), .pImageInfo = &images[i]};
+    }
+    VkDescriptorBufferInfo zero = vk_exec_zero_uniform(20 * 16);
+    VkDescriptorBufferInfo uniforms[] = {ray ? filter.lighting : zero, ray ? filter.camera : zero};
+    for (unsigned i = FILTER_BINDING; i < CONTACT_BINDINGS; i++)
+        w[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = i,
+            .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &uniforms[i - FILTER_BINDING]};
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, C.pipe);
-    rec_push(C.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, C.layout, 0, 3, w);
+    rec_push(C.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, C.layout, 0, CONTACT_BINDINGS, w);
     vkCmdPushConstants(cb, C.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pcv, pcv);
     vkCmdDispatch(cb, (j->scene.width + 7) / 8, (j->scene.height + 7) / 8, 1);
     vk_texture_storage_written(j->scene.img);   // the march wrote the scene colour: a fence write-back snapshot made before is stale

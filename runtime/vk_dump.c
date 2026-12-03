@@ -46,6 +46,8 @@
 int vk_dump_armed;
 static uint64_t dump_frame, log_from;   // log_from: TOTK_DUMP_LOG, first frame logged to passes.txt without images
 static int64_t geometry_world_us;
+static int rt03_capture, rt03_shadows;
+int vk_rt03_ready, vk_rt03_timing, vk_rt03_warm;
 static int geometry_started;   // 1: capture buffer ready, -1: capture declined
 static char dir[400];
 static FILE *passes_f, *images_f;
@@ -323,8 +325,11 @@ static const char *copy_region(VkExec *ex, VkImage image, VkFormat vf, VkImageAs
     }
     j->map = info.pMappedData, j->bytes = bytes, j->f = f, j->w = w, j->h = h, j->d = d;
     // A completion job can outlive the replay frame that queued it.
-    j->raw = vk_dump_geometry_active() && (f->vk == VK_FORMAT_D32_SFLOAT || f->vk == VK_FORMAT_R32_SFLOAT) &&
-             w == 1600 && h == 896 && d == 1;
+    j->raw = vk_dump_geometry_active() && d == 1 &&
+             (((f->vk == VK_FORMAT_D32_SFLOAT || f->vk == VK_FORMAT_R32_SFLOAT) && w == 1600 && h == 896) ||
+              (rt03_shadows && (!strcmp(name, "rt03-raster-light") || !strcmp(name, "rt03-corrected-light") ||
+                               !strcmp(name, "rt03-ray-status") || !strcmp(name, "rt03-light-material") ||
+                               !strncmp(name, "rt03-filter-", 12))));
     snprintf(j->name, sizeof j->name, "%s", name);
     VkMemoryBarrier2 pre = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                             .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -471,7 +476,16 @@ void vk_dump_geometry_prepare(void) {
         rt_log("rt02 capture: replay settings changed before the capture frame");
         return;
     }
-    geometry_started = vk_scene_capture_allocate() ? 1 : -1;
+    geometry_started = vk_scene_capture_allocate(rt03_shadows) ? 1 : -1;
+    if (geometry_started == 1 && rt03_capture && !vk_rt03_timing && !vk_sun_shadow_mode_prepare()) {
+        rt_log("rt03: could not reserve the lighting mode capture");
+        rt03_capture = rt03_shadows = 0;
+    }
+    if (geometry_started == 1 && rt03_shadows && !vk_rt03_timing && !vk_sun_shadow_prepare()) {
+        rt_log("rt03: GPU shadow resources unavailable, using raster sunlight");
+        vk_sun_shadow_release();
+        rt03_shadows = 0;
+    }
     if (geometry_started < 0) rt_log("rt02 capture: buffer allocation failed");
 }
 
@@ -498,7 +512,7 @@ __attribute__((format(printf, 2, 3))) static void sp(Str *b, const char *fmt, ..
     b->n += (size_t)k;
 }
 
-// SPIR-V hash of a shader; the first time, its SPIR-V goes to sh_<hash>.spv.
+// SPIR-V hash of a shader. Only a diagnostic capture exports the binary.
 static uint64_t shader_hash(const GfxShader *s) {
     static struct { const GfxShader *s; uint64_t h; } tab[1024];
     static int n;
@@ -509,10 +523,12 @@ static uint64_t shader_hash(const GfxShader *s) {
     const uint32_t *w = gfx_shader_spirv(s, &words);
     const uint8_t *b = (const uint8_t *)w;
     for (uint64_t i = 0; i < words * 4; i++) h = (h ^ b[i]) * 0x100000001b3ull;
-    char path[600];
-    snprintf(path, sizeof path, "%s/sh_%016llx.spv", dir, (unsigned long long)h);
-    FILE *f = fopen(path, "wb");
-    if (f) fwrite(w, 4, (size_t)words, f), fclose(f);
+    if (!vk_rt03_timing) {
+        char path[600];
+        snprintf(path, sizeof path, "%s/sh_%016llx.spv", dir, (unsigned long long)h);
+        FILE *f = fopen(path, "wb");
+        if (f) fwrite(w, 4, (size_t)words, f), fclose(f);
+    }
     if (n < 1024) tab[n].s = s, tab[n].h = h, n++;
     return h;
 }
@@ -698,10 +714,270 @@ static uint64_t bindings_hash(const VkExec *ex, const VkPipeInfo *info) {
     return h;
 }
 
+// A diagnostic takes the same depth inputs and c4 bytes as the lighting draws. Reject ambiguous passes.
+static struct {
+    const VkTexImage *device, *linear;
+    VkDescriptorBufferInfo mode;
+    float c4[45 * 4];
+    int valid, invalid;
+} rt03_light;
+
+static struct {
+    VkImage scene, device, linear;
+    VkImage raster;
+    const VkTexImage *depth[2];
+    VkImageView shadow;
+    VkExecTarget material;
+    const VkTexImage *guides[3];
+    VkDescriptorBufferInfo filter_lighting, filter_camera;
+    float c4[45 * 4];
+    uint64_t fence;
+    int last_filter, sampled;
+} rt03_frame;
+
+static const VkTexImage *rt03_texture_input(const VkExec *ex, int slot, VkFormat format, uint32_t width, uint32_t height) {
+    view_t view;
+    int has_view = 0;
+    const VkTexImage *t = vk_texture_by_id(NVN_HANDLE_TEX(ex->tex[nvn_stage(GFX_STAGE_FS)][slot]), &view, &has_view);
+    if (!t || has_view || t->format != format || t->width != width || t->height != height || t->samples != 1 ||
+        t->type != VK_IMAGE_TYPE_2D || t->layers != 1 || !(t->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
+        t->image == ex->depth.image)
+        return VK_NULL_HANDLE;
+    for (uint32_t i = 0; i < 8; i++)
+        if (t->image == ex->color[i].image) return VK_NULL_HANDLE;
+    return t;
+}
+
+static int rt03_sun_contract(VkExec *ex, const uint8_t *camera) {
+    const uint8_t *light_block = vk_exec_bound_uniform(ex, GFX_STAGE_FS, 9, 6 * 16, 1);
+    if (!light_block) return 0;
+    float cascade[4], light[8];
+    memcpy(cascade, camera + 44 * 16, sizeof cascade);
+    memcpy(light, light_block + 4 * 16, sizeof light);
+    if (!(fmaxf(light[4], fmaxf(light[5], light[6])) > 0)) return 0;
+    float alignment = 0, cascade_length = 0, light_length = 0;
+    for (unsigned i = 0; i < 3; i++) {
+        alignment += cascade[i] * light[i];
+        cascade_length += cascade[i] * cascade[i];
+        light_length += light[i] * light[i];
+    }
+    return alignment > .9998f * sqrtf(cascade_length * light_length);
+}
+
+static void rt03_lighting_draw(VkExec *ex, const VkPipeState *state) {
+    if (rt03_frame.material.img && ex->depth.image == rt03_frame.material.image && state->ds.dw)
+        rt03_frame.material = (VkExecTarget){0};
+    if (ex->pass_w == 800 && ex->pass_h == 448 && ex->pass_ncolor == 1 &&
+        ex->color[0].image == rt03_frame.raster && rt03_frame.fence == ex->fence && !vk_rt03_ready) {
+        int override = 0;
+        const VkTexImage *source = vk_texture_by_id(NVN_HANDLE_TEX(ex->tex[nvn_stage(GFX_STAGE_FS)][0]), NULL, &override);
+        rt03_frame.last_filter = pass_draws == 1 && shader_hash(state->fs) == 0xdf84611abe1df0aaull &&
+                                 source && !override && source->format == VK_FORMAT_R8G8B8A8_UNORM &&
+                                 source->width == 400 && source->height == 224;
+    }
+    if (ex->pass_w != 800 || ex->pass_h != 448 || ex->pass_ncolor != 8 ||
+        ex->color[0].format != VK_FORMAT_R8G8B8A8_UNORM || rt03_light.invalid)
+        return;
+    uint64_t fs = shader_hash(state->fs);
+    int known = fs == 0x7ea5ea0fe00fa2a2ull || fs == 0xdb4505863f537878ull || fs == 0xbfc6ac5af20e4579ull;
+    const uint8_t *block = known && ex->ubo[nvn_stage(GFX_STAGE_FS)][1].size == 0x940 ?
+                           vk_exec_bound_uniform(ex, GFX_STAGE_FS, 4, sizeof rt03_light.c4, 0) : NULL;
+    if (block && !rt03_sun_contract(ex, block)) {
+        rt03_light.invalid = 1;
+        rt_log("rt03: unverified sunlight parameters, keeping raster lighting");
+        return;
+    }
+    VkDescriptorBufferInfo mode = vk_exec_uniform_descriptor(ex, GFX_STAGE_FS, 13, 4 * 16);
+    const VkTexImage *d = block && mode.buffer ? rt03_texture_input(ex, 7, VK_FORMAT_D32_SFLOAT, 1600, 896) : NULL;
+    const VkTexImage *l = d ? rt03_texture_input(ex, 4, VK_FORMAT_R32_SFLOAT, 1600, 896) : NULL;
+    if (!l || (rt03_light.valid && (rt03_light.device != d || rt03_light.linear != l ||
+                                   rt03_light.mode.buffer != mode.buffer || rt03_light.mode.offset != mode.offset ||
+                                   memcmp(rt03_light.c4, block, sizeof rt03_light.c4)))) {
+        rt03_light.invalid = 1;
+        return;
+    }
+    rt03_light.valid = 1;
+    rt03_light.device = d;
+    rt03_light.linear = l;
+    rt03_light.mode = mode;
+    memcpy(rt03_light.c4, block, sizeof rt03_light.c4);
+}
+
+static void rt03_lighting_end(VkExec *ex, int pass) {
+    if (rt03_shadows && ex->pass_w == 1600 && ex->pass_h == 896 && ex->depth.format == VK_FORMAT_D32_SFLOAT &&
+        ex->color[5].format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && ex->color[7].format == VK_FORMAT_R32_SFLOAT &&
+        ex->color[5].image && ex->color[7].image && !rt03_frame.fence) {
+        rt03_frame.scene = ex->color[5].image;
+        rt03_frame.device = ex->depth.image;
+        rt03_frame.linear = ex->color[7].image;
+    }
+    if (rt03_light.valid && !rt03_light.invalid) {
+        if (!vk_sun_shadow_copy_mode(ex, &rt03_light.mode)) rt03_light.invalid = 1;
+        if (rt03_shadows && !rt03_light.invalid && rt03_frame.scene && !rt03_frame.fence &&
+            rt03_frame.device == rt03_light.device->image && rt03_frame.linear == rt03_light.linear->image) {
+            rt03_frame.fence = ex->fence;
+            rt03_frame.raster = ex->color[0].image;
+            rt03_frame.depth[0] = rt03_light.device;
+            rt03_frame.depth[1] = rt03_light.linear;
+            memcpy(rt03_frame.c4, rt03_light.c4, sizeof rt03_frame.c4);
+        }
+    }
+    if (rt03_light.valid && !rt03_light.invalid && !vk_rt03_timing) {
+        char device[48], linear[48];
+        snprintf(device, sizeof device, "rt03-%04d-device", pass);
+        snprintf(linear, sizeof linear, "rt03-%04d-linear", pass);
+        if (ex->nfbl) vk_exec_barrier(ex);
+        const char *d = copy_out(ex, rt03_light.device->image, VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT,
+                                 0, 0, 1600, 896, 1, device);
+        const char *l = copy_out(ex, rt03_light.linear->image, VK_FORMAT_R32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT,
+                                 0, 0, 1600, 896, 1, linear);
+        if (!d && !l) {
+            fprintf(passes_f, "  rt03 lighting %04d fence %llu c4", pass, (unsigned long long)ex->fence);
+            for (unsigned i = 0; i < sizeof rt03_light.c4 / sizeof(float); i++)
+                fprintf(passes_f, " %a", (double)rt03_light.c4[i]);
+            fputc('\n', passes_f);
+        } else {
+            rt_log("rt03 capture: lighting inputs unavailable, device %s, linear %s", d ? d : "ok", l ? l : "ok");
+        }
+    }
+    memset(&rt03_light, 0, sizeof rt03_light);
+    if (rt03_frame.last_filter && ex->color[0].image == rt03_frame.raster && ex->fence == rt03_frame.fence &&
+        ex->color[0].img && !ex->color[0].level && !ex->color[0].base_layer && ex->color[0].samples == 1) {
+        if (ex->nfbl) vk_exec_barrier(ex);
+        rt03_frame.shadow = vk_scene_capture_sun(ex, rt03_frame.c4, rt03_frame.depth[0], rt03_frame.depth[1],
+                                                 ex->color[0].img);
+        if (rt03_frame.shadow) {
+            vk_rt03_ready = 1;
+        } else rt_log("rt03: same-frame inputs could not be verified, using raster sunlight");
+        if (rt03_frame.shadow && !vk_rt03_timing) {
+            const char *before = copy_out(ex, rt03_frame.raster, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
+                                          0, 0, 800, 448, 1, "rt03-raster-light");
+            const char *after = copy_out(ex, vk_sun_shadow_image(0), VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
+                                         0, 0, 800, 448, 1, "rt03-corrected-light");
+            const char *status = copy_out(ex, vk_sun_shadow_image(1), VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
+                                          0, 0, 800, 448, 1, "rt03-ray-status");
+            if (before || after || status) rt_log("rt03: sunlight image capture failed");
+        }
+    }
+    rt03_frame.last_filter = 0;
+    if (rt03_frame.sampled && ex->color[0].image == rt03_frame.scene && ex->depth.format == VK_FORMAT_D16_UNORM) {
+        rt_log("rt03: sunlight sampled by %d composite bindings", rt03_frame.sampled);
+        if (rt03_frame.material.img && !vk_rt03_timing) {
+            if (ex->nfbl) vk_exec_barrier(ex);
+            if (copy_out(ex, rt03_frame.material.image, VK_FORMAT_D16_UNORM, VK_IMAGE_ASPECT_DEPTH_BIT,
+                         0, 0, 1600, 896, 1, "rt03-light-material"))
+                rt_log("rt03: light material capture failed");
+            static const char *const names[] = {"rt03-filter-depth", "rt03-filter-guide", "rt03-filter-normal"};
+            for (unsigned i = 0; i < 3; i++) {
+                const VkTexImage *t = rt03_frame.guides[i];
+                if (copy_out(ex, t->image, t->format, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, t->width, t->height, 1, names[i]))
+                    rt_log("rt03: could not capture %s", names[i]);
+            }
+            vk_sun_shadow_copy_filter(ex, &rt03_frame.filter_lighting, &rt03_frame.filter_camera);
+        }
+        rt03_frame.sampled = 0;
+        vk_exec_draw_new_cb(ex);
+    }
+}
+
+static int rt03_clamped_sampler(uint64_t texture, samp_par *sampler) {
+    return vk_sampler_params(NVN_HANDLE_SAMP(texture), sampler) &&
+           sampler->ws == NVN_WRAP_MODE_CLAMP_TO_EDGE && sampler->wt == NVN_WRAP_MODE_CLAMP_TO_EDGE &&
+           sampler->aniso <= 1 && sampler->cmp_mode == NVN_COMPARE_MODE_NONE &&
+           sampler->reduction == NVN_SAMPLER_REDUCTION_AVERAGE;
+}
+
+int vk_rt03_sun_pending(const VkExec *ex, const VkPipeState *state) {
+    return vk_rt03_ready && ex->fence == rt03_frame.fence && ex->pass_w == 1600 && ex->pass_h == 896 &&
+           ex->color[0].image == rt03_frame.scene && ex->depth.format == VK_FORMAT_D16_UNORM &&
+           shader_hash(state->fs) == 0xf56c3234f86cdd83ull;
+}
+
+VkImageView vk_rt03_sun_view(VkExec *ex, uint64_t texture, const VkPipeState *state, VkViewport viewport) {
+    if (!vk_rt03_sun_pending(ex, state)) return VK_NULL_HANDLE;
+    int override = 0;
+    const VkTexImage *t = vk_texture_by_id(NVN_HANDLE_TEX(texture), NULL, &override);
+    if (!t || override || t->image != rt03_frame.raster) return VK_NULL_HANDLE;
+    // The fullscreen direct-light draw tests the D16 material class at depth 0.5.
+    if (!ex->depth.img || !(ex->depth.img->usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
+        ex->depth.level || ex->depth.base_layer || ex->depth.samples != 1 ||
+        shader_hash(state->vs) != 0xdaf474883584e2c7ull || !state->ds.dt || state->ds.dw ||
+        state->ds.df != NVN_DEPTH_FUNC_EQUAL || state->ds.st || !state->depth_minus_w || state->poly.offset_en ||
+        state->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS || viewport.x || viewport.y != 896 ||
+        viewport.width != 1600 || viewport.height != -896 || viewport.minDepth != 0 || viewport.maxDepth != 1)
+        return VK_NULL_HANDLE;
+    VkRect2D sc = vk_exec_scissor(ex);
+    if (sc.offset.x || sc.offset.y || sc.extent.width != 1600 || sc.extent.height != 896) return VK_NULL_HANDLE;
+    const uint8_t *c4 = vk_exec_bound_uniform(ex, GFX_STAGE_VS, 4, 148 * 16, 0);
+    const uint8_t *c11 = vk_exec_bound_uniform(ex, GFX_STAGE_VS, 11, 26 * 16, 0);
+    if (!c4 || !c11) return VK_NULL_HANDLE;
+    float offset, material;
+    memcpy(&offset, c4 + 16 * 147 + 8, sizeof offset);
+    memcpy(&material, c11 + 16 * 25, sizeof material);
+    if (offset != .5f || material != 0) return VK_NULL_HANDLE;
+    // The admitted composite can shift alpha within the original 2x2 tap cell only at this viewport scale.
+    const float dims[] = {1600, 896, 1.0f / 1600, 1.0f / 896};
+    if (memcmp(c4 + 18 * 16, dims, sizeof dims)) return VK_NULL_HANDLE;
+    const VkTexImage *depth = rt03_texture_input(ex, 4, VK_FORMAT_R32_SFLOAT, 1600, 896);
+    const VkTexImage *guides[] = {rt03_texture_input(ex, 5, VK_FORMAT_R32_SFLOAT, 800, 448),
+        rt03_texture_input(ex, 18, VK_FORMAT_R8G8B8A8_UNORM, 800, 448),
+        rt03_texture_input(ex, 1, VK_FORMAT_R8G8B8A8_UNORM, 1600, 896)};
+    VkDescriptorBufferInfo lighting = vk_exec_uniform_descriptor(ex, GFX_STAGE_FS, 13, 20 * 16);
+    VkDescriptorBufferInfo filter_camera = vk_exec_uniform_descriptor(ex, GFX_STAGE_FS, 4, 19 * 16);
+    samp_par sampler;
+    int samplers = rt03_clamped_sampler(texture, &sampler) &&
+                   sampler.magf == NVN_MAG_FILTER_LINEAR && (sampler.minf & 1) && t->levels == 1;
+    static const int slots[] = {4, 5, 18, 1};
+    for (unsigned i = 0; samplers && i < sizeof slots / sizeof slots[0]; i++)
+        samplers = rt03_clamped_sampler(ex->tex[nvn_stage(GFX_STAGE_FS)][slots[i]], &sampler);
+    const uint8_t *fragment_camera = vk_exec_bound_uniform(ex, GFX_STAGE_FS, 4, 19 * 16, 1);
+    int grid = fragment_camera && !memcmp(fragment_camera + 18 * 16, dims, sizeof dims);
+    if (!depth || depth->image != rt03_frame.linear || !guides[0] || !guides[1] || !guides[2] ||
+        !lighting.buffer || !filter_camera.buffer || !grid || !samplers) {
+        rt_log("rt03: composite filter inputs unverified: depth %d, guides %d/%d/%d, lighting %d, camera %d, grid %d, samplers %d",
+               depth && depth->image == rt03_frame.linear, guides[0] != NULL, guides[1] != NULL, guides[2] != NULL,
+               lighting.buffer != VK_NULL_HANDLE, filter_camera.buffer != VK_NULL_HANDLE, grid, samplers);
+        return VK_NULL_HANDLE;
+    }
+    memcpy(rt03_frame.guides, guides, sizeof guides);
+    rt03_frame.filter_lighting = lighting;
+    rt03_frame.filter_camera = filter_camera;
+    rt03_frame.material = ex->depth;
+    rt03_frame.sampled++;
+    return rt03_frame.shadow;
+}
+
+VkImageView vk_rt03_contact(const VkExec *ex, const VkExecJob *job, VkRt03Contact *contact) {
+    const float *c4 = rt03_frame.c4;
+    if (!rt03_frame.material.img || ex->fence != rt03_frame.fence || job->scene.image != rt03_frame.scene ||
+        job->depth.image != rt03_frame.linear || job->sun.image != rt03_frame.raster ||
+        job->pc[0] != c4[7 * 4] || job->pc[1] != c4[8 * 4 + 1] ||
+        job->pc[2] != c4[14 * 4 + 1] || job->pc[15] != c4[14 * 4])
+        return VK_NULL_HANDLE;
+    const float *sun = c4 + 44 * 4;
+    float alignment = -(job->pc[4] * sun[0] + job->pc[5] * sun[1] + job->pc[6] * sun[2]);
+    float length = sqrtf(sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2]);
+    if (!(alignment > .9998f * length)) return VK_NULL_HANDLE;
+    contact->material = vk_exec_target_view(rt03_frame.material.img, VK_FORMAT_D16_UNORM, VK_IMAGE_VIEW_TYPE_2D,
+                                           VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1, 0);
+    if (!contact->material) return VK_NULL_HANDLE;
+    for (unsigned i = 0; i < 3; i++) {
+        const VkTexImage *t = rt03_frame.guides[i];
+        contact->guides[i] = vk_exec_target_view(t, t->format, VK_IMAGE_VIEW_TYPE_2D,
+                                                VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0);
+        if (!contact->guides[i]) return VK_NULL_HANDLE;
+    }
+    contact->lighting = rt03_frame.filter_lighting;
+    contact->camera = rt03_frame.filter_camera;
+    return vk_sun_shadow_status();
+}
+
 void vk_dump_draw(VkExec *ex, const VkPipeState *s, VkPipeline p, const VkPipeInfo *info) {
     plat_mutex_lock(&rec_lock);
     if (!active()) goto out;
     pass_draws++;
+    if (rt03_capture && vk_dump_geometry_active()) rt03_lighting_draw(ex, s);
+    if (vk_rt03_timing) goto out;
     uint64_t th = bindings_hash(ex, info);
     for (int i = 0; i < nents; i++)
         if (ents[i].p == p && ents[i].th == th) {
@@ -767,6 +1043,14 @@ void vk_dump_pass_end(VkExec *ex) {
     plat_mutex_lock(&rec_lock);
     if (!active()) goto out;
     int n = seq++;
+    if (vk_rt03_timing) {
+        if (vk_dump_geometry_active()) {
+            vk_scene_capture_pass_end(ex, (unsigned)n);
+            rt03_lighting_end(ex, n);
+        }
+        pass_draws = 0;
+        goto out;
+    }
     uint64_t sig = targets_sig(ex);
     int geometry = vk_dump_geometry_active() && vk_scene_capture_pass_end(ex, (unsigned)n);
     pass_decide(!geometry && skip_runs && sig == last_targets);
@@ -782,6 +1066,7 @@ void vk_dump_pass_end(VkExec *ex) {
         target_line(ex, &ex->color[i], tag, n);
     }
     if (ex->depth.tex) target_line(ex, &ex->depth, "td", n);
+    if (rt03_capture && vk_dump_geometry_active()) rt03_lighting_end(ex, n);
     for (int i = 0; i < nents; i++) {
         fprintf(passes_f, "  pipe %d (draws %d): %s", i, ents[i].draws, ents[i].text);
         free(ents[i].text);
@@ -797,6 +1082,7 @@ out:
 }
 
 void vk_dump_dispatch(VkExec *ex, const GfxShader *cs, VkPipeline p, const VkPipeInfo *info, const p_dispatch *d) {
+    if (vk_rt03_timing) return;
     (void)p;
     plat_mutex_lock(&rec_lock);
     if (!active()) goto out;
@@ -854,6 +1140,7 @@ static void region_desc(const NVNcopyRegion *r, char *buf, size_t n) {
 }
 
 void vk_dump_copy(VkExec *ex, uint32_t op, const void *payload) {
+    if (vk_rt03_timing) return;
     (void)ex;
     plat_mutex_lock(&rec_lock);
     if (!active()) goto out;
@@ -898,7 +1185,8 @@ static void make_dirs(char *path) { plat_file_mkdir_p(path); }
 
 void vk_dump_init(void) {
     const char *d = cfg_get("TOTK_DUMP_DIR");
-    const char *geometry = cfg_get("TOTK_DUMP_RT02");
+    const char *shadow = cfg_get("TOTK_DUMP_RT03");
+    const char *geometry = shadow && *shadow ? shadow : cfg_get("TOTK_DUMP_RT02");
     if (geometry && *geometry) {
         char *end;
         unsigned long long ms = strtoull(geometry, &end, 10);
@@ -906,11 +1194,26 @@ void vk_dump_init(void) {
         else if (!vk_scene_capture_supported()) rt_log("rt02 capture: unsupported game, device or replay settings");
         else if (!vk_scene_output_path(d, dir, sizeof dir, 1))
             rt_log("rt02 capture: cannot create a fresh output directory under the executable's build directory");
-        else geometry_world_us = (int64_t)ms * 1000;
+        else {
+            geometry_world_us = (int64_t)ms * 1000;
+            rt03_capture = shadow && *shadow;
+            rt03_shadows = rt03_capture && cfg_get("TOTK_RT03_SHADOWS") && cfg_bool("TOTK_RT03_SHADOWS");
+        }
     }
+    if (shadow && *shadow && !rt03_capture) return;
     const char *e = cfg_get("TOTK_DUMP");
     dump_frame = geometry_world_us ? UINT64_MAX : e && *e ? strtoull(e, NULL, 10) : 0;
     if (!dump_frame) return;
+    if (rt03_capture && cfg_get("TOTK_RT03_TIMING") && cfg_bool("TOTK_RT03_TIMING")) {
+        if (!rt03_shadows) return;
+        if (!vk_sun_shadow_prepare() || !vk_scene_capture_allocate(1)) {
+            rt_log("rt03: timing run could not reserve the shadow resources");
+            vk_sun_shadow_release();
+            return;
+        }
+        vk_rt03_timing = 1;
+        return;
+    }
     const char *lf = cfg_get("TOTK_DUMP_LOG");
     if (lf && *lf) log_from = strtoull(lf, NULL, 10);
     const char *sr = cfg_get("TOTK_DUMP_SKIP_RUNS");
@@ -954,16 +1257,38 @@ void vk_dump_init(void) {
     else rt_log("vk_dump: frame %llu goes to %s", (unsigned long long)dump_frame, dir);
 }
 
+static void rt03_timing_complete(void *arg) {
+    (void)arg;
+    vk_scene_capture_finish(NULL);
+}
+
 void vk_dump_present(uint64_t frame) {
-    if (geometry_world_us && dump_frame == UINT64_MAX && frame_step_world_us() >= geometry_world_us)
-        dump_frame = frame + 1;
+    if (geometry_world_us && dump_frame == UINT64_MAX) {
+        int64_t world_us = frame_step_world_us();
+        if (world_us >= geometry_world_us) {
+            dump_frame = frame + 1;
+            if (vk_rt03_timing) vk_dump_armed = 1;
+        }
+        // Sample pipeline states across the approach without arming the draw diagnostics.
+        vk_rt03_warm = vk_rt03_timing && world_us > 0 && geometry_world_us - world_us > 50000 && !(frame & 31);
+    }
     if (frame != dump_frame) return;
     plat_mutex_lock(&rec_lock);
     finished = 1;
     plat_mutex_unlock(&rec_lock);
+    if (vk_rt03_timing) {
+        vk_rt03_ready = vk_dump_armed = vk_rt03_timing = 0;
+        // The selected present follows every replay submission that can read these resources.
+        vk_completion_add(vk_sync_issued(), rt03_timing_complete, NULL);
+        return;
+    }
     // A declined capture has no copies unless earlier frames were requested with TOTK_DUMP_LOG.
     if (geometry_started >= 0 || log_from) vk_sync_finish();
-    if (geometry_started == 1) vk_scene_capture_finish(dir);
+    vk_rt03_ready = 0;
+    if (geometry_started == 1) {
+        if (rt03_capture) vk_sun_shadow_save_mode(dir);
+        vk_scene_capture_finish(dir);
+    }
     plat_mutex_lock(&img_lock);
     fclose(images_f);
     images_f = NULL;

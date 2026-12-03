@@ -69,7 +69,7 @@ enum {
     R_SetRasterizerDiscardEnable, R_SetScissorWithCount, R_SetStencilCompareMask, R_SetStencilOp, R_SetStencilReference,
     R_SetStencilTestEnable, R_SetStencilWriteMask, R_SetViewportWithCount, R_WriteTimestamp, R_WriteTimestamp2,
     R_PushTpl, R_Push, R_VertexInput, R_Bool, R_PolygonMode, R_BlendEnable, R_BlendEquation, R_WriteMask, R_EndCb,
-    R_PassMark, R_BeginCb, R_Submit,
+    R_PassMark, R_BeginCb, R_Submit, R_DrawIndexedXfb,
 };
 
 static uint64_t now_ns(void) { return plat_now_ns(); }
@@ -472,6 +472,35 @@ void rec_check_log(void) {
 #define OWNED(cb) (rec_live && (cb) == rec_cb)
 
 int rec_owns(VkCommandBuffer cb) { return OWNED(cb); }
+
+typedef struct {
+    PFN_vkCmdBindTransformFeedbackBuffersEXT bind;
+    PFN_vkCmdBeginTransformFeedbackEXT begin;
+    PFN_vkCmdEndTransformFeedbackEXT end;
+    VkBuffer buffer;
+    VkDeviceSize offset, size, counter;
+    VkDrawIndexedIndirectCommand draw;
+} XfbDraw;
+
+static void draw_indexed_xfb(VkCommandBuffer cb, const XfbDraw *a) {
+    a->bind(cb, 0, 1, &a->buffer, &a->offset, &a->size);
+    a->begin(cb, 0, 0, NULL, NULL);
+    vkCmdDrawIndexed(cb, a->draw.indexCount, a->draw.instanceCount, a->draw.firstIndex,
+                     a->draw.vertexOffset, a->draw.firstInstance);
+    a->end(cb, 0, 1, &a->buffer, &a->counter);
+}
+
+void rec_draw_indexed_xfb(VkCommandBuffer cb, PFN_vkCmdBindTransformFeedbackBuffersEXT bind,
+                          PFN_vkCmdBeginTransformFeedbackEXT begin, PFN_vkCmdEndTransformFeedbackEXT end,
+                          VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, VkDeviceSize counter,
+                          VkDrawIndexedIndirectCommand draw) {
+    XfbDraw a = {bind, begin, end, buffer, offset, size, counter, draw};
+    if (OWNED(cb)) {
+        XfbDraw *packet = put(R_DrawIndexedXfb, sizeof a);
+        *packet = a;
+        pub();
+    } else draw_indexed_xfb(cb, &a);
+}
 // A call the ring takes no packet for: everything queued first, then the call here.
 #define FALLBACK() (rec_drain(), RS_.fallbacks++)
 
@@ -913,6 +942,7 @@ static void exec_packet(uint32_t op, void *p) {
     case R_BlendEquation: { A_Targets *a = p; ((PFN_vkCmdSetColorBlendEquationEXT)a->fn)(cb, a->first, a->n, a->v); break; }
     case R_WriteMask: { A_Targets *a = p; ((PFN_vkCmdSetColorWriteMaskEXT)a->fn)(cb, a->first, a->n, a->v); break; }
     case R_PassMark: { A_PassMark *a = p; vk_pass_mark_cmd(cb, a->id, a->end); break; }
+    case R_DrawIndexedXfb: draw_indexed_xfb(cb, p); break;
     case R_EndCb: {
         A_EndCb *a = p;
         if (a->kind) vk_crumb(cb, a->kind, a->n);
