@@ -4,18 +4,71 @@ layout(local_size_x = 64) in;
 
 struct Caster {
     mat4 clip_from_world_rows;
+    mat4 posed_clip_to_eye_rows;
     uvec4 range;   // first output triangle, output capacity, source vec4 offset, byte counter index
+    uvec4 pose;    // camera source offset, byte counter index, cascade culled faces, clockwise front face
 };
 layout(std430, binding = 0) readonly buffer Feedback { uvec4 words[]; } source;
-layout(std430, binding = 1) readonly buffer Casters { Caster draw[]; } caster;
-layout(std430, binding = 2) writeonly buffer Vertices { vec4 position[]; } target;
+// Two packed VkAccelerationStructureInstanceKHR records precede the caster table.
+layout(std430, binding = 1) buffer Casters { uint instances[32]; Caster draw[]; } caster;
+layout(std430, binding = 2) buffer Vertices { vec4 position[]; } target;
+struct Cutout {
+    vec2 uv[3];
+    vec2 dx, dy, reciprocal_w_gradient;
+    vec4 clip_w, clip_z;
+    vec2 screen[3];
+};
+layout(std430, binding = 3) writeonly buffer Cutouts { Cutout primitive[]; } cutout;
 layout(push_constant) uniform Scene {
     vec4 eye;
     uint draws;
     uint triangles;
+    uint opaque;
+    uint track;      // 0: decode current casters; 1: build the cache; 2: check cached geometry
+    uint rigid_draw;
+    layout(offset = 48) vec4 rigid_transform[3];
 } scene;
 
+const uint RIGID_MASK_WORD = 28u;
+const uint INSTANCE_MASK = 0xff000000u;
+shared uint rigid_invalid;
+
+// The tracked geometry comes from the actual cascade vertex shader. Check all positions
+// against the cached local mesh so resource reuse and geometry writes cannot leave a stale caster.
+void track_rigid() {
+    uint lane = gl_LocalInvocationIndex;
+    if (lane == 0) rigid_invalid = 0u;
+    barrier();
+
+    Caster d = caster.draw[scene.rigid_draw];
+    uint vertices = d.range.y * 3u;
+    uint recorded = source.words[d.range.w / 4][d.range.w % 4];
+    if (recorded != vertices * 16u) {
+        if (lane == 0) atomicOr(rigid_invalid, 1u);
+    } else {
+        mat4 to_world = inverse(transpose(d.clip_from_world_rows));
+        vec4 x = scene.rigid_transform[0], y = scene.rigid_transform[1], z = scene.rigid_transform[2];
+        mat4 to_local = inverse(transpose(mat4(x, y, z, vec4(0, 0, 0, 1))));
+        for (uint i = lane; i < vertices; i += gl_WorkGroupSize.x) {
+            vec4 p = to_world * uintBitsToFloat(source.words[d.range.z + i]);
+            vec3 local = (to_local * vec4(p.xyz / p.w - scene.eye.xyz, 1)).xyz;
+            bool valid = all(lessThan(abs(local), vec3(1000.0)));
+            if (scene.track == 1u)
+                target.position[i] = valid ? vec4(local, 0) : vec4(0);
+            else
+                valid = valid && all(lessThanEqual(abs(local - target.position[i].xyz), vec3(.001)));
+            if (!valid) atomicOr(rigid_invalid, 1u);
+        }
+    }
+    barrier();
+    if (lane == 0 && rigid_invalid == 0u) caster.instances[RIGID_MASK_WORD] |= INSTANCE_MASK;
+}
+
 void main() {
+    if (scene.track != 0u) {
+        track_rigid();
+        return;
+    }
     uint triangle = gl_GlobalInvocationID.x;
     if (triangle >= scene.triangles) return;
     uint first = 0, last = scene.draws;
@@ -26,15 +79,64 @@ void main() {
     }
     Caster d = caster.draw[first];
     uint local_triangle = triangle - d.range.x;
-    uint available = min(source.words[d.range.w / 4][d.range.w % 4] / 48, d.range.y);
+    bool masked = triangle >= scene.opaque;
+    uint stride = masked ? 2 : 1;
+    uint available = min(source.words[d.range.w / 4][d.range.w % 4] / (48 * stride), d.range.y);
     vec3 vertices[3];
-    bool valid = local_triangle < available;
+    vec2 screen[3];
+    Cutout sample_data;
+    bool cached = first == scene.rigid_draw && (caster.instances[RIGID_MASK_WORD] & INSTANCE_MASK) != 0u;
+    bool posed = d.pose.y != 0u;
+    bool valid = !cached && local_triangle < available;
+    if (posed)
+        valid = valid && source.words[d.pose.y / 4][d.pose.y % 4] / 48u == available;
     if (valid) {
         mat4 world = inverse(transpose(d.clip_from_world_rows));
         for (uint i = 0; i < 3; i++) {
-            vec4 p = world * uintBitsToFloat(source.words[d.range.z + local_triangle * 3 + i]);
+            uint base = d.range.z + (local_triangle * 3 + i) * stride;
+            vec4 clip = uintBitsToFloat(source.words[base]);
+            vec4 p = world * clip;
             vertices[i] = p.xyz / p.w - scene.eye.xyz;
             valid = valid && !any(isnan(vertices[i])) && all(lessThan(abs(vertices[i]), vec3(100000.0)));
+            if (masked || (posed && d.pose.z != 0u)) {
+                valid = valid && clip.w > 0.0 && clip.w < 1e6;
+                screen[i] = clip.xy / clip.w * vec2(400, -400);
+            }
+            if (masked) {
+                sample_data.clip_w[i] = clip.w;
+                sample_data.clip_z[i] = clip.z;
+                sample_data.screen[i] = screen[i];
+                sample_data.uv[i] = uintBitsToFloat(source.words[base + 1]).xy;
+                valid = valid && all(lessThan(abs(sample_data.uv[i]), vec2(1e5)));
+            }
+        }
+        if (posed && valid) {
+            mat4 clip_to_eye = transpose(d.posed_clip_to_eye_rows);
+            for (uint i = 0; i < 3; i++) {
+                vec4 p = clip_to_eye * uintBitsToFloat(source.words[d.pose.x + local_triangle * 3 + i]);
+                valid = valid && all(lessThanEqual(abs(vertices[i] - p.xyz), vec3(.002)));
+            }
+            if (d.pose.z != 0u) {
+                float winding = determinant(mat2(screen[1] - screen[0], screen[2] - screen[0]));
+                bool front = d.pose.w != 0u ? winding > 0.0 : winding < 0.0;
+                valid = valid && winding != 0.0 && (d.pose.z & (front ? 1u : 2u)) == 0u;
+            }
+        }
+        if (masked && valid) {
+            mat2 basis = mat2(screen[1] - screen[0], screen[2] - screen[0]);
+            valid = abs(determinant(basis)) > 1e-8;
+            if (valid) {
+                mat2 screen_to_weights = inverse(basis);
+                vec3 q = 1.0 / sample_data.clip_w.xyz;
+                mat2 gradient = mat2(sample_data.uv[1] * q.y - sample_data.uv[0] * q.x,
+                                     sample_data.uv[2] * q.z - sample_data.uv[0] * q.x) * screen_to_weights;
+                sample_data.dx = gradient[0];
+                sample_data.dy = gradient[1];
+                sample_data.reciprocal_w_gradient = vec2(q.y - q.x, q.z - q.x) * screen_to_weights;
+                sample_data.clip_w.w = 0;
+                sample_data.clip_z.w = 0;
+                cutout.primitive[triangle - scene.opaque] = sample_data;
+            }
         }
     }
     for (uint i = 0; i < 3; i++)

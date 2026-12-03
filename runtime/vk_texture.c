@@ -1791,6 +1791,13 @@ const VkTexImage *vk_texture_by_id(int id, view_t *view, int *has_view) {
     return r;
 }
 
+const VkTexImage *vk_texture_cached_slot_locked(int id) {
+    if (id < 0 || id >= ntslots || !tslots[id].used) return NULL;
+    const TexSlot *s = &tslots[id];
+    uint32_t index = sinfo[id] & 0xffff;
+    return s->ce && s->cgen == agen[index] && arev[index] != submit_epoch ? &s->ce->pub : NULL;
+}
+
 const VkTexImage *vk_texture_by_id_locked(int id, view_t *view, int *has_view) {
     if (id < 0 || id >= ntslots || !tslots[id].used) return NULL;
     TexSlot *s = &tslots[id];

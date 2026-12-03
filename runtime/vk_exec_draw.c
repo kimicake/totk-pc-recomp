@@ -4837,6 +4837,38 @@ VkDescriptorBufferInfo vk_exec_uniform_descriptor(VkExec *ex, int gfx_stage, int
     return (VkDescriptorBufferInfo){0};
 }
 
+static int view_belongs_to_image(const ViewNode *views, VkImageView view) {
+    for (const ViewNode *entry = views; entry; entry = entry->next)
+        if (entry->view == view) return 1;
+    return 0;
+}
+
+const VkTexImage *vk_exec_bound_sampled_locked(VkExec *ex, int stage, int slot, VkDescriptorImageInfo *out) {
+    const VkPipeInfo *info = ex->draw->PM.info;
+    const VkDescSlot *descs = bind_inc_mode() ? ex->draw->BI.d : ex->draw->d;
+    if (!info || !ex->draw->PM.valid) return NULL;
+    uint32_t index = 0;
+    for (uint32_t i = 0; i < info->n_bindings; i++) {
+        const VkPipeBinding *binding = &info->bindings[i];
+        uint32_t count = binding->count ? binding->count : 1;
+        if (binding->stage == stage && binding->kind == GFX_RES_TEX &&
+            binding->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && binding->res &&
+            slot >= binding->res->slot && slot - binding->res->slot < (int)count) {
+            VkDescriptorImageInfo image = descs[index + slot - binding->res->slot].image;
+            uint64_t handle = ex->tex[nvn_stage_of(stage)][slot];
+            const VkTexImage *texture = vk_texture_cached_slot_locked(NVN_HANDLE_TEX(handle));
+            // A guest thread can register a new slot after the descriptor was bound.
+            if (!texture || !views_by_image.klen ||
+                !view_belongs_to_image(nvn_hm_get(&views_by_image, &texture->image), image.imageView))
+                return NULL;
+            *out = image;
+            return texture;
+        }
+        index += count;
+    }
+    return NULL;
+}
+
 // Inspect only the memory actually bound for the draw. An RT03 light block can use a host-written
 // transient slice when the replay merged inline uniform updates.
 const uint8_t *vk_exec_bound_uniform(VkExec *ex, int gfx_stage, int slot, uint64_t bytes, int allow_scratch) {
@@ -4867,6 +4899,18 @@ static VkDeviceSize capture_vertex_range(const VkExecDraw *draw) {
         !draw->B.vb[stream] || draw->B.vb[stream] == Z.zbuf)
         return 0;
     return draw->B.vsz[stream];
+}
+
+static VkSceneVertexInput capture_joint_input(const VkExecDraw *draw) {
+    const uint32_t attribute = draw->B.st.vattr[6];
+    va_st joints;
+    memcpy(&joints, &attribute, sizeof joints);
+    unsigned stream = joints.stream;
+    if (stream >= 16 || !(draw->B.vmask & (1u << stream)) || !draw->B.vb[stream] ||
+        draw->B.vb[stream] == Z.zbuf || !draw->B.st.vstream[stream].stride || draw->B.st.vstream[stream].divisor)
+        return (VkSceneVertexInput){0};
+    return (VkSceneVertexInput){draw->B.vb[stream], draw->B.vo[stream], draw->B.vsz[stream], attribute,
+                                draw->B.st.vstream[stream].stride};
 }
 
 static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
@@ -4914,9 +4958,10 @@ static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
         VK_MEM_BOUND(sp);
     }
     int family = geometry ? vk_scene_capture_family(ex, D->B.st.vs) : 0;
+    VkSceneVertexInput joints = family && vk_rt04_capture ? capture_joint_input(D) : (VkSceneVertexInput){0};
     if (!family || !vk_scene_capture_draw(ex, &D->B.st, d, family, capture_vertex_range(D),
                                           draw_viewport(ex), vk_exec_bound_uniform(ex, GFX_STAGE_VS, 4, 224, 0),
-                                          vk_exec_bound_uniform(ex, GFX_STAGE_VS, 7, 64, 0))) {
+                                          vk_exec_bound_uniform(ex, GFX_STAGE_VS, 7, 64, 0), &joints)) {
         vkCmdDrawIndexed(ex->cb, (uint32_t)d->count, d->instances > 0 ? (uint32_t)d->instances : 1, 0, d->base_vertex,
                          (uint32_t)d->base_instance);
         ex->recorded++;

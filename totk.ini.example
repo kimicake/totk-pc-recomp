@@ -690,3 +690,4 @@
 
 # RT02 developer capture is enabled through TOTK_DUMP_RT02 in the environment. See docs/settings.md.
 # RT03 developer capture uses TOTK_DUMP_RT03 and TOTK_RT03_SHADOWS in the environment.
+# RT04 developer capture uses TOTK_DUMP_RT04 and TOTK_RT04_SHADOWS in the environment.

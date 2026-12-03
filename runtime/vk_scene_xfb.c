@@ -7,14 +7,14 @@ enum {
     SPV_CAPABILITY = 17, SPV_ENTRY_POINT = 15, SPV_EXECUTION_MODE = 16,
     SPV_TYPE_FLOAT = 22, SPV_TYPE_VECTOR = 23, SPV_TYPE_STRUCT = 30,
     SPV_TYPE_POINTER = 32, SPV_VARIABLE = 59, SPV_DECORATE = 71, SPV_MEMBER_DECORATE = 72,
-    SPV_VERTEX = 0, SPV_OUTPUT = 3, SPV_BUILTIN = 11, SPV_POSITION = 0,
+    SPV_VERTEX = 0, SPV_OUTPUT = 3, SPV_BUILTIN = 11, SPV_POSITION = 0, SPV_LOCATION = 30,
     SPV_XFB_MODE = 11, SPV_OFFSET = 35, SPV_XFB_BUFFER = 36, SPV_XFB_STRIDE = 37,
     SPV_XFB_CAPABILITY = 53,
 };
 
-uint32_t *vk_scene_xfb_spirv(const uint32_t *words, size_t count, size_t *patched_count) {
+static uint32_t *scene_xfb_spirv(const uint32_t *words, size_t count, size_t *patched_count, int with_uv) {
     *patched_count = 0;
-    if (count < 7 || count > SIZE_MAX / sizeof *words - 18 || words[0] != 0x07230203 ||
+    if (count < 7 || count > SIZE_MAX / sizeof *words - 30 || words[0] != 0x07230203 ||
         words[5] != (2u << 16 | SPV_CAPABILITY))
         return NULL;
 
@@ -74,6 +74,7 @@ uint32_t *vk_scene_xfb_spirv(const uint32_t *words, size_t count, size_t *patche
             break;
         }
     }
+    size_t interface_start = interface;
     while (interface < entry_end && words[interface] != output) ++interface;
     if (interface == entry_end) return NULL;
 
@@ -92,20 +93,55 @@ uint32_t *vk_scene_xfb_spirv(const uint32_t *words, size_t count, size_t *patche
 
     const uint32_t capability[] = {2u << 16 | SPV_CAPABILITY, SPV_XFB_CAPABILITY};
     const uint32_t mode[] = {3u << 16 | SPV_EXECUTION_MODE, words[entry + 2], SPV_XFB_MODE};
+    uint32_t uv = 0;
+    if (with_uv) {
+        uint32_t uv_pointer = 0;
+        for (size_t i = position; i < count; i += words[i] >> 16) {
+            const uint32_t *op = words + i;
+            if (op[0] == (4u << 16 | SPV_TYPE_POINTER) && op[2] == SPV_OUTPUT && op[3] == position_type)
+                uv_pointer = op[1];
+            if (!uv_pointer || op[0] != (4u << 16 | SPV_VARIABLE) || op[1] != uv_pointer || op[3] != SPV_OUTPUT)
+                continue;
+            for (size_t j = entry_end; j < count; j += words[j] >> 16) {
+                if (words[j] != (4u << 16 | SPV_DECORATE) || words[j + 1] != op[2] ||
+                    words[j + 2] != SPV_LOCATION || words[j + 3] != 0)
+                    continue;
+                if (uv) return NULL;
+                uv = op[2];
+            }
+        }
+        size_t i = interface_start;
+        while (i < entry_end && words[i] != uv) ++i;
+        if (!uv || i == entry_end) return NULL;
+    }
+
+    const uint32_t stride = with_uv ? 32 : 16;
     const uint32_t annotations[] = {
         4u << 16 | SPV_DECORATE, output, SPV_XFB_BUFFER, 0,
-        4u << 16 | SPV_DECORATE, output, SPV_XFB_STRIDE, 16,
+        4u << 16 | SPV_DECORATE, output, SPV_XFB_STRIDE, stride,
         5u << 16 | SPV_MEMBER_DECORATE, position_struct, 0, SPV_OFFSET, 0,
+        4u << 16 | SPV_DECORATE, uv, SPV_XFB_BUFFER, 0,
+        4u << 16 | SPV_DECORATE, uv, SPV_XFB_STRIDE, stride,
+        4u << 16 | SPV_DECORATE, uv, SPV_OFFSET, 16,
     };
-    uint32_t *result = malloc(count * sizeof *words + sizeof capability + sizeof mode + sizeof annotations);
+    const size_t annotation_words = with_uv ? 25 : 13;
+    uint32_t *result = malloc((count + 5 + annotation_words) * sizeof *words);
     if (!result) return NULL;
     memcpy(result, words, 5 * sizeof *words);
     memcpy(result + 5, capability, sizeof capability);
     memcpy(result + 7, words + 5, (entry_end - 5) * sizeof *words);
     memcpy(result + entry_end + 2, mode, sizeof mode);
     memcpy(result + entry_end + 5, words + entry_end, (position - entry_end) * sizeof *words);
-    memcpy(result + position + 5, annotations, sizeof annotations);
-    memcpy(result + position + 18, words + position, (count - position) * sizeof *words);
-    *patched_count = count + 18;
+    memcpy(result + position + 5, annotations, annotation_words * sizeof *words);
+    memcpy(result + position + 5 + annotation_words, words + position, (count - position) * sizeof *words);
+    *patched_count = count + 5 + annotation_words;
     return result;
+}
+
+uint32_t *vk_scene_xfb_spirv(const uint32_t *words, size_t count, size_t *patched_count) {
+    return scene_xfb_spirv(words, count, patched_count, 0);
+}
+
+uint32_t *vk_scene_xfb_spirv_uv(const uint32_t *words, size_t count, size_t *patched_count) {
+    return scene_xfb_spirv(words, count, patched_count, 1);
 }

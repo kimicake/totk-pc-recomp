@@ -12,14 +12,27 @@ layout(std140, binding = 6) uniform LightingMode {
     vec4 values[4];
 } lighting;
 
+layout(binding = 7) uniform sampler2D opacity;
+struct Cutout {
+    vec2 uv[3];
+    vec2 dx, dy, reciprocal_w_gradient;
+    vec4 clip_w, clip_z;
+    vec2 screen[3];
+};
+layout(std430, binding = 8) readonly buffer Cutouts { Cutout primitive[]; } cutout;
+layout(binding = 9, rgba8) uniform writeonly image2D cutout_status;
+
 layout(push_constant) uniform Camera {
     vec4 proj;       // x and y projection scale, near, far
     vec4 clip_depth; // projection rows 2 and 3 (columns z and w), for the D32 check
     vec4 to_world_x;
     vec4 to_world_y;
     vec4 to_world_z;
-    vec4 sun;        // unit direction in view space
+    vec4 sun;        // unit direction in view space, with the cutout alpha threshold in w
+    uint debug;
 } frame;
+const uint DEBUG_CUTOUT = 1u;
+const uint DEBUG_MOTION = 2u;
 
 bool receiver(ivec2 pixel, ivec2 size, out vec3 p) {
     p = vec3(0);
@@ -40,8 +53,57 @@ vec3 view_to_world(vec3 p) {
     return vec3(dot(p, frame.to_world_x.xyz), dot(p, frame.to_world_y.xyz), dot(p, frame.to_world_z.xyz));
 }
 
+// At the raster sample and helper lanes, UV is a quotient of two affine functions of screen position.
+vec2 projected_uv(Cutout d, vec2 uv_over_w, float reciprocal_w, vec2 offset) {
+    return (uv_over_w + d.dx * offset.x + d.dy * offset.y) /
+           (reciprocal_w + dot(d.reciprocal_w_gradient, offset));
+}
+
+bool cascade_covers(vec2 p, float z, float w) {
+    return w > 0.0 && z >= -w && z <= w &&
+           p.x >= -400.0 && p.x < 400.0 && p.y >= -400.0 && p.y < 400.0;
+}
+
+bool cutout_darkens_output(float alpha, float without_cutout) {
+    // Leave one UNORM step of clearance for implementation-dependent rounding.
+    return without_cutout - alpha > 1.0 / 255.0;
+}
+
+// Return 1 for opaque, 0 for a verified hole and -1 for an unverified footprint.
+int cutout_coverage(Cutout d, vec3 weight) {
+    vec3 screen_weight = d.clip_w.xyz * weight;
+    float w = screen_weight.x + screen_weight.y + screen_weight.z;
+    vec2 hit = (d.screen[0] * screen_weight.x + d.screen[1] * screen_weight.y +
+                d.screen[2] * screen_weight.z) / w;
+    if (!cascade_covers(hit, dot(d.clip_z.xyz, weight), w)) return -1;
+    vec2 uv_over_w = (d.uv[0] * weight.x + d.uv[1] * weight.y + d.uv[2] * weight.z) / w;
+    vec2 pixel = floor(hit);
+    vec2 quad = floor(pixel * .5) * 2.0 + .5;
+    vec2 offset = quad - hit;
+    float q = 1.0 / w;
+    vec2 top_left = projected_uv(d, uv_over_w, q, offset);
+    vec2 top_right = projected_uv(d, uv_over_w, q, offset + vec2(1, 0));
+    vec2 bottom_left = projected_uv(d, uv_over_w, q, offset + vec2(0, 1));
+    vec2 bottom_right = projected_uv(d, uv_over_w, q, offset + vec2(1));
+    vec2 dx[2] = vec2[2](top_right - top_left, bottom_right - bottom_left);
+    vec2 dy[2] = vec2[2](bottom_left - top_left, bottom_right - top_right);
+    vec2 uv = projected_uv(d, uv_over_w, q, pixel + .5 - hit);
+    if (!all(lessThan(abs(vec4(dx[0], dx[1])), vec4(1e5))) ||
+        !all(lessThan(abs(vec4(dy[0], dy[1])), vec4(1e5))) ||
+        !all(lessThan(abs(uv), vec2(1e5))))
+        return -1;
+
+    // Implicit raster derivatives can use either row or column of the quad.
+    bool solid = !(textureGrad(opacity, uv, dx[0], dy[0]).a < frame.sun.w);
+    for (int y = 0; y < 2; y++)
+        for (int x = 0; x < 2; x++)
+            if ((x != 0 || y != 0) && (textureGrad(opacity, uv, dx[y], dy[x]).a < frame.sun.w) == solid)
+                return -1;
+    return solid ? 1 : 0;
+}
+
 // The third channel is the nearest blocker distance divided by 2 m, clamped to the contact range.
-vec3 visibility(ivec2 pixel) {
+vec3 visibility(ivec2 pixel, inout uvec4 cutout_counts, inout uint extra_blockers) {
     ivec2 size = textureSize(linear_depth, 0);
     vec3 p, l, r, t, b;
     if (!receiver(pixel, size, p)) return vec3(0.0, 1.0, 1.0);
@@ -68,12 +130,40 @@ vec3 visibility(ivec2 pixel) {
         float angle = float(i) * 2.39996323;
         vec3 direction = view_to_world(normalize(sun + radius * (cos(angle) * tangent + sin(angle) * bitangent)));
         rayQueryEXT ray;
-        rayQueryInitializeEXT(ray, scene, gl_RayFlagsOpaqueEXT, 0xff, origin, .005, direction, 64.0);
-        while (rayQueryProceedEXT(ray)) {}
-        if (rayQueryGetIntersectionTypeEXT(ray, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+        uint flags = frame.sun.w > 0.0 ? 0u : gl_RayFlagsOpaqueEXT;
+        rayQueryInitializeEXT(ray, scene, flags, 0xff, origin, .005, direction, 64.0);
+        float closest_hole = 64.0;
+        while (rayQueryProceedEXT(ray)) {
+            if (rayQueryGetIntersectionTypeEXT(ray, false) != gl_RayQueryCandidateIntersectionTriangleEXT ||
+                rayQueryGetIntersectionGeometryIndexEXT(ray, false) != 1u)
+                continue;
+            Cutout sample_data = cutout.primitive[rayQueryGetIntersectionPrimitiveIndexEXT(ray, false)];
+            vec2 barycentric = rayQueryGetIntersectionBarycentricsEXT(ray, false);
+            vec3 weight = vec3(1.0 - barycentric.x - barycentric.y, barycentric);
+            int covered = cutout_coverage(sample_data, weight);
+            if (covered > 0) {
+                rayQueryConfirmIntersectionEXT(ray);
+                if ((frame.debug & DEBUG_CUTOUT) != 0u) cutout_counts.x++;
+            } else if (covered == 0 && (frame.debug & DEBUG_CUTOUT) != 0u) {
+                closest_hole = min(closest_hole, rayQueryGetIntersectionTEXT(ray, false));
+                cutout_counts.y++;
+            }
+        }
+        if (rayQueryGetIntersectionTypeEXT(ray, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
             open++;
-        else
-            nearest = min(nearest, rayQueryGetIntersectionTEXT(ray, true));
+            if (closest_hole < 64.0) cutout_counts.z++;
+        } else {
+            float hit = rayQueryGetIntersectionTEXT(ray, true);
+            nearest = min(nearest, hit);
+            if (closest_hole < hit) cutout_counts.w++;
+            if ((frame.debug & DEBUG_CUTOUT) != 0u && rayQueryGetIntersectionGeometryIndexEXT(ray, true) == 1u) {
+                rayQueryInitializeEXT(ray, scene, gl_RayFlagsCullNoOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+                                      0xff, origin, .005, direction, 64.0);
+                while (rayQueryProceedEXT(ray)) {}
+                if (rayQueryGetIntersectionTypeEXT(ray, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+                    extra_blockers++;
+            }
+        }
     }
     return vec3(1.0, float(open) / samples, nearest * .5);
 }
@@ -86,7 +176,12 @@ void main() {
     bool outside = lighting.values[2].y == 1.0 && lighting.values[2].w > 0.0 &&
                    lighting.values[1].y < 1.0 && lighting.values[3].z > 0.0;
     ivec2 pixel = p * 2 + 1;
-    vec3 status = outside && raster.a > 0 ? visibility(pixel) : vec3(0.0, 1.0, 1.0);
+    uvec4 cutout_counts = uvec4(0);
+    uint extra_blockers = 0;
+    bool motion_probe = (frame.debug & DEBUG_MOTION) != 0u;
+    vec3 status = outside && (raster.a > 0 || motion_probe) ?
+        visibility(pixel, cutout_counts, extra_blockers) : vec3(0.0, 1.0, 1.0);
+    vec3 trace = status;
     if (status.y < raster.a) {
         ivec2 size = textureSize(linear_depth, 0);
         vec3 center;
@@ -101,7 +196,15 @@ void main() {
                     status.y = 1.0;
             }
     }
+    float alpha = min(raster.a, status.y);
+    if ((frame.debug & DEBUG_CUTOUT) != 0u) {
+        float without_cutout = min(raster.a, status.y + float(extra_blockers) / 8.0);
+        cutout_counts.x = min(cutout_counts.x, 127u);
+        if (cutout_darkens_output(alpha, without_cutout)) cutout_counts.x |= 128u;
+        imageStore(cutout_status, p, vec4(min(cutout_counts, uvec4(255))) / 255.0);
+    }
+    if (motion_probe) status = trace;
     imageStore(ray_status, p, vec4(status.xy, raster.a, status.z));
-    raster.a = min(raster.a, status.y);
+    raster.a = alpha;
     imageStore(corrected_light, p, raster);
 }

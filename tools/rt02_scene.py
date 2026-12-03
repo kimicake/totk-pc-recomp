@@ -29,6 +29,7 @@ class Draw:
     viewport: np.ndarray
     points: np.ndarray
     object_rows: bytes
+    uv: np.ndarray | None = None
 
     def field(self, name):
         return int(self.record[name])
@@ -52,24 +53,29 @@ def divide(points):
     return points[..., :3] / points[..., 3:4]
 
 
-def read_capture(folder):
+def read_capture(folder, *, stem="rt02"):
+    if stem not in ("rt02", "rt04"):
+        raise ValueError("unknown geometry capture format")
     draws = []
     reserved = 0
     last_index = -1
-    with (folder / 'rt02.csv').open(newline='') as table:
+    with (folder / f'{stem}.csv').open(newline='') as table:
         for record in csv.DictReader(table):
             index, size = int(record['draw']), int(record['clip_bytes'])
-            if index <= last_index or index >= LIMIT_DRAWS or size <= 0 or size % 48:
+            width = 8 if stem == 'rt04' and int(record.get('masked', 0)) else 4
+            if index <= last_index or index >= LIMIT_DRAWS or size <= 0 or size % (12 * width):
                 raise ValueError('invalid draw ordinal or extent')
             last_index = index
             reserved += size
             if reserved > 32 << 20:
                 raise ValueError('capture exceeds its position budget')
-            positions_path = folder / f'rt02-{index:03}.clip'
-            uniform_path = folder / f'rt02-{index:03}.ubo'
+            positions_path = folder / f'{stem}-{index:03}.clip'
+            uniform_path = folder / f'{stem}-{index:03}.ubo'
             if positions_path.stat().st_size != size or uniform_path.stat().st_size != 352:
                 raise ValueError(f'bad capture size for draw {index}')
-            clip = np.fromfile(positions_path, '<f4').astype('f8').reshape(-1, 3, 4)
+            vertices = np.fromfile(positions_path, '<f4').astype('f8').reshape(-1, 3, width)
+            clip = vertices[..., :4]
+            uv = vertices[..., 4:6] if width == 8 else None
             raw = uniform_path.read_bytes()
             block = np.frombuffer(raw, dtype='<f4').astype('f8').reshape(-1, 4)
             if not int(record['have']) & 1:
@@ -86,7 +92,7 @@ def read_capture(folder):
             viewport = np.array([float(record[k]) for k in ('x', 'y', 'vpw', 'vph', 'near', 'far')])
             if not np.all(np.isfinite(viewport)) or np.any(viewport[2:4] == 0) or viewport[4] == viewport[5]:
                 raise ValueError(f'invalid viewport for draw {index}')
-            draws.append(Draw(record, camera, projection, viewport, points, raw[288:]))
+            draws.append(Draw(record, camera, projection, viewport, points, raw[288:], uv))
     return draws
 
 

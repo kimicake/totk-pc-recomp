@@ -76,6 +76,13 @@ Many rows below are developer tools that only act together with another setting 
 
 `TOTK_DUMP_RT03=<world milliseconds>` selects a directional-shadow diagnostic frame with the same requirements and output path rules as RT02. It adds the lighting draw's camera and sunlight constants and its full-resolution depth inputs. Set `TOTK_RT03_SHADOWS=1` to request the experimental direct sunlight correction for the selected frame. Set `TOTK_RT03_TIMING=1` with the correction enabled to skip the diagnostic exports and readback wait during a quiet timing run. See the [RT03 stage](ray-tracing/stages/RT03-directional-shadows.md) for the supported configurations and mask viewer.
 
+Set `TOTK_DUMP_RT04=<world milliseconds>` to capture moving geometry and the verified cutout material. Set
+`TOTK_RT04_SHADOWS=1` to apply the selected frame's ray visibility. `TOTK_RT03_TIMING=1` also enables the shared
+export-free timing path for RT04. In this mode a comma-separated list of times follows a rigid instance across
+selected frames. In a single-frame export capture, `TOTK_RT04_PROBE_INDICES` selects the unique verified
+camera draw with that index count for an isolated ray-visibility capture. The [RT04 stage](ray-tracing/stages/RT04-dynamic-geometry.md) lists the supported
+geometry, capture and motion checks.
+
 ## Automated tests and test hooks
 
 | Setting | What it does | Effect of changing it | Safety |

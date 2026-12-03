@@ -55,12 +55,20 @@ int vk_scene_output_path(const char *requested, char *output, size_t cap, int di
 
 typedef struct {
     uint64_t shader, fence, index_address, vertex_address, vertex_bytes, camera_address;
+    uint64_t shape_address, skeleton_address;
+    uint32_t skeleton_size;
     VkDeviceSize offset, capacity;
     VkViewport viewport;
     p_draw_idx draw;
     uint32_t pass, width, height, layer, attribute, stride;
-    uint8_t restart, minus_w, have;
-    float camera[56], object[16];
+    uint8_t restart, minus_w, have, masked, ray_cutout, cull, front_cw;
+    VkDescriptorImageInfo opacity;
+    const VkTexImage *opacity_image;
+    uint64_t opacity_handle, opacity_token;
+    uint32_t opacity_uploads;
+    float alpha_cutoff;
+    VkSceneVertexInput joints;
+    float camera[56], object[16], object_origin[3];
 } SceneDraw;
 
 static struct {
@@ -68,6 +76,7 @@ static struct {
     VmaAllocation allocation;
     const uint8_t *map;
     VkDeviceSize max_range, used;
+    int uv_supported;
     PFN_vkCmdBindTransformFeedbackBuffersEXT bind;
     PFN_vkCmdBeginTransformFeedbackEXT begin;
     PFN_vkCmdEndTransformFeedbackEXT end;
@@ -79,6 +88,9 @@ static struct {
     SceneDraw draw[DRAW_LIMIT];
     unsigned shaders, draws, synced, layout, indirect, non_indexed, topology, range, uniforms, budget;
 } capture;
+
+static SceneDraw tracked_rigid;
+static uint32_t rigid_generation;
 
 static int shadow_pass(const VkExec *ex) {
     return ex->pass_depth == VK_FORMAT_D16_UNORM && ex->pass_ncolor == 0 &&
@@ -93,15 +105,45 @@ static int camera_pass(const VkExec *ex) {
 #define RIGID_VS 0x5882da1810e8f1b9ull
 #define TERRAIN_FS 0xe51a7d7d769be616ull
 #define SHADOW_FS 0x2a2a791c699a7ff0ull
+#define SKINNED_CASCADE_VS 0xe279ec1dc32cd427ull
+#define SKINNED_CAMERA_VS 0x881a1b9d43b264cfull
+#define CUTOUT_CASCADE_VS 0x7fb150b76c4f5b28ull
+#define CUTOUT_CASCADE_FS 0xbb111dd4977d7b94ull
+
+static int cutout_vertex(uint64_t hash) {
+    return hash == CUTOUT_CASCADE_VS || hash == 0x28f43bd9d7adbf1dull;
+}
+
+static int dynamic_depth_draw(const VkPipeState *state) {
+    // Transform feedback runs before rasterizer discard and depth state take effect.
+    return !state->raster_discard && state->poly.mode == NVN_POLYGON_MODE_FILL &&
+           state->ds.dw && state->ds.dt && state->ds.df != NVN_DEPTH_FUNC_NEVER && !state->ds.st &&
+           state->poly.cull != NVN_FACE_FRONT_AND_BACK && !state->ms.a2c && !state->color.blend_en;
+}
 
 static int admitted_shader(const VkExec *ex, uint64_t vs, uint64_t fs) {
+    if (vk_rt04_capture) {
+        // The captured triangles precede raster scissoring and sample coverage.
+        VkRect2D coverage = vk_exec_scissor(ex);
+        if (coverage.offset.x || coverage.offset.y ||
+            coverage.extent.width != ex->pass_w || coverage.extent.height != ex->pass_h ||
+            ex->pass_samples != VK_SAMPLE_COUNT_1_BIT)
+            return 0;
+    }
     if (camera_pass(ex)) {
         if (vs == TERRAIN_VS) return fs == TERRAIN_FS;
-        return vs == RIGID_VS && (fs == 0xd943a4f396b5e2f2ull || fs == 0x0c9a5158959ee47dull ||
-                                  fs == 0xcff8192ec07c11feull || fs == 0xfa8665a6789fa396ull);
+        if (vk_rt04_capture && vs == SKINNED_CAMERA_VS)
+            return fs == 0xd943a4f396b5e2f2ull && dynamic_depth_draw(&ex->pipe);
+        return vs == RIGID_VS && (!vk_rt04_capture || dynamic_depth_draw(&ex->pipe)) &&
+               (fs == 0xd943a4f396b5e2f2ull || fs == 0x0c9a5158959ee47dull ||
+                fs == 0xcff8192ec07c11feull || fs == 0xfa8665a6789fa396ull);
     }
+    if (vk_rt04_capture && capture.uv_supported && cutout_vertex(vs) && fs == CUTOUT_CASCADE_FS)
+        return shadow_pass(ex) && ex->pipe.poly.cull == NVN_FACE_NONE && dynamic_depth_draw(&ex->pipe);
     // Other variants of the shadow shaders use fragment discard and cannot cast opaque rays.
-    return shadow_pass(ex) && fs == SHADOW_FS && (vs == 0x71b358342e443a53ull || vs == 0xe73249e3045a352eull);
+    return shadow_pass(ex) && fs == SHADOW_FS && (!vk_rt04_capture || dynamic_depth_draw(&ex->pipe)) &&
+           (vs == 0x71b358342e443a53ull || vs == 0xe73249e3045a352eull ||
+            (vk_rt04_capture && vs == SKINNED_CASCADE_VS));
 }
 
 int vk_scene_capture_supported(void) {
@@ -115,6 +157,8 @@ int vk_scene_capture_supported(void) {
     VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &feedback};
     vkGetPhysicalDeviceProperties2(c->phys, &props);
     capture.max_range = feedback.maxTransformFeedbackBufferSize;
+    capture.uv_supported = capture.max_range >= 96 && feedback.maxTransformFeedbackBufferDataStride >= 32 &&
+                           feedback.maxTransformFeedbackBufferDataSize >= 32 && feedback.maxTransformFeedbackStreamDataSize >= 32;
     capture.bind = (PFN_vkCmdBindTransformFeedbackBuffersEXT)vkGetDeviceProcAddr(c->device, "vkCmdBindTransformFeedbackBuffersEXT");
     capture.begin = (PFN_vkCmdBeginTransformFeedbackEXT)vkGetDeviceProcAddr(c->device, "vkCmdBeginTransformFeedbackEXT");
     capture.end = (PFN_vkCmdEndTransformFeedbackEXT)vkGetDeviceProcAddr(c->device, "vkCmdEndTransformFeedbackEXT");
@@ -163,7 +207,8 @@ const GfxShader *vk_scene_capture_shader(const VkExec *ex, const GfxShader *vs, 
     int vertex = shader_index(vs);
     if (vertex < 0) return vs;
     uint64_t hash = capture.shader[vertex].hash;
-    if (hash != TERRAIN_VS && hash != RIGID_VS && hash != 0x71b358342e443a53ull && hash != 0xe73249e3045a352eull)
+    if (hash != TERRAIN_VS && hash != RIGID_VS && hash != 0x71b358342e443a53ull && hash != 0xe73249e3045a352eull &&
+        !(vk_rt04_capture && (hash == SKINNED_CASCADE_VS || hash == SKINNED_CAMERA_VS || cutout_vertex(hash))))
         return vs;
     int fragment = shader_index(fs);
     if (fragment < 0 || !admitted_shader(ex, hash, capture.shader[fragment].hash)) return vs;
@@ -172,7 +217,8 @@ const GfxShader *vk_scene_capture_shader(const VkExec *ex, const GfxShader *vs, 
         uint64_t count;
         size_t n;
         const uint32_t *words = gfx_shader_spirv(vs, &count);
-        uint32_t *patched = vk_scene_xfb_spirv(words, (size_t)count, &n);
+        uint32_t *patched = cutout_vertex(hash) ? vk_scene_xfb_spirv_uv(words, (size_t)count, &n) :
+                                                        vk_scene_xfb_spirv(words, (size_t)count, &n);
         if (patched) {
             capture.shader[vertex].variant = gfx_shader_capture_variant(vs, patched, n);
             free(patched);
@@ -215,9 +261,36 @@ static int capture_position_valid(va_st attribute, const VkPipeState *state, int
     return first + width <= vertex_bytes;
 }
 
+static int capture_opacity(VkExec *ex, SceneDraw *draw) {
+    // The identified fragment shader tests slot 16 alpha against c11[33].z.
+    const uint8_t *material = vk_exec_bound_uniform(ex, GFX_STAGE_FS, 11, 34 * 16, 0);
+    if (!material) return 0;
+    memcpy(&draw->alpha_cutoff, material + 33 * 16 + 8, sizeof draw->alpha_cutoff);
+    if (!(draw->alpha_cutoff > 0 && draw->alpha_cutoff <= 1)) return 0;
+
+    vk_texture_lock();
+    draw->opacity_handle = ex->tex[NVN_SHADER_STAGE_FRAGMENT][16];
+    const VkTexImage *t = vk_exec_bound_sampled_locked(ex, GFX_STAGE_FS, 16, &draw->opacity);
+    draw->opacity_image = t;
+    draw->opacity_token = vk_texture_slot_token(NVN_HANDLE_TEX(draw->opacity_handle));
+    int valid = draw->opacity_token && draw->opacity.sampler && draw->opacity.imageLayout == VK_IMAGE_LAYOUT_GENERAL &&
+        draw->opacity.sampler == vk_sampler_by_id_locked(NVN_HANDLE_SAMP(draw->opacity_handle)) &&
+        t && t->type == VK_IMAGE_TYPE_2D && t->layers == 1 && t->samples == 1 && !t->gone &&
+        !t->gpu_owned && t->mirrored && !t->bound && t->image != ex->depth.image &&
+        !(t->usage & VK_IMAGE_USAGE_STORAGE_BIT);
+    if (valid) {
+        int changed, written;
+        vk_texture_debug(t, &draw->opacity_uploads, &changed, &written);
+        valid = !written;
+    }
+    vk_texture_unlock();
+    return valid;
+}
+
 int vk_scene_capture_draw(VkExec *ex, const VkPipeState *state, const p_draw_idx *draw, int family,
                            VkDeviceSize vertex_bytes, VkViewport viewport,
-                           const uint8_t *camera, const uint8_t *object) {
+                           const uint8_t *camera, const uint8_t *object,
+                           const VkSceneVertexInput *joints) {
     uint64_t hash = capture.shader[family - 1].hash;
     if (draw->instances != 1 ||
         (draw->prim != NVN_DRAW_PRIMITIVE_TRIANGLES && draw->prim != NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP)) {
@@ -231,25 +304,46 @@ int vk_scene_capture_draw(VkExec *ex, const VkPipeState *state, const p_draw_idx
         capture.range++;
         return 0;
     }
-    if (!camera || (hash != TERRAIN_VS && !object)) {
+    int skinned = hash == SKINNED_CAMERA_VS || hash == SKINNED_CASCADE_VS;
+    if (!camera || (hash != TERRAIN_VS && !object) ||
+        (skinned && (!joints->buffer || !vk_exec_bound_uniform(ex, GFX_STAGE_VS, 5, 48, 0)))) {
         capture.uniforms++;
         return 0;
     }
+    int masked = cutout_vertex(hash);
     VkDeviceSize size = (draw->prim == NVN_DRAW_PRIMITIVE_TRIANGLES ? 16ull : 48ull) * (uint32_t)draw->count;
+    if (masked) size *= 2;
     if (capture.draws == DRAW_LIMIT || size > capture.max_range || size > POSITION_BYTES - capture.used) {
         capture.budget++;
         return 0;
     }
     const NVNbufferRange *vertex = &ex->vbuf[attribute.stream];
-    SceneDraw *record = &capture.draw[capture.draws++];
+    SceneDraw *record = &capture.draw[capture.draws];
     *record = (SceneDraw){.shader = hash, .fence = ex->fence, .index_address = draw->ibuf,
         .vertex_address = vertex->address, .vertex_bytes = vertex_bytes, .camera_address = ex->ubo[0][1].addr,
         .offset = capture.used, .capacity = size, .viewport = viewport, .draw = *draw,
         .width = ex->pass_w, .height = ex->pass_h, .layer = ex->depth.base_layer, .attribute = state->vattr[0],
         .stride = state->vstream[attribute.stream].stride, .restart = state->prim_restart,
-        .minus_w = state->depth_minus_w, .have = object ? 5 : 1};
+        .minus_w = state->depth_minus_w, .have = object ? 5 : 1, .masked = masked,
+        .cull = state->poly.cull, .front_cw = state->poly.front == NVN_FRONT_FACE_CW};
+    if (masked && !capture_opacity(ex, record)) {
+        capture.uniforms++;
+        return 0;
+    }
+    capture.draws++;
     memcpy(record->camera, camera, sizeof record->camera);
     if (object) memcpy(record->object, object, sizeof record->object);
+    if (vk_rt04_capture) {
+        record->shape_address = object ? ex->ubo[0][4].addr : 0;
+        record->skeleton_address = skinned ? ex->ubo[0][2].addr : 0;
+        record->skeleton_size = skinned ? ex->ubo[0][2].size : 0;
+        if (skinned) record->joints = *joints;
+        const uint8_t *shape = object ? vk_exec_bound_uniform(ex, GFX_STAGE_VS, 7, 128, 0) : NULL;
+        if (shape) {
+            memcpy(record->object_origin, shape + 7 * 16, sizeof record->object_origin);
+            record->have |= 8;
+        }
+    }
 
     VkDeviceSize counter = POSITION_BYTES + (capture.draws - 1) * sizeof(uint32_t);
     rec_draw_indexed_xfb(ex->cb, capture.bind, capture.begin, capture.end, capture.buffer, capture.used, size, counter,
@@ -276,6 +370,76 @@ int vk_scene_capture_pass_end(VkExec *ex, unsigned pass) {
 
 static float sun_dot(const float *a, const float *b) {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+static int same_mesh(const SceneDraw *a, const SceneDraw *b) {
+    return a->index_address == b->index_address && a->vertex_address == b->vertex_address &&
+           a->vertex_bytes == b->vertex_bytes && a->attribute == b->attribute && a->stride == b->stride &&
+           a->restart == b->restart && a->draw.prim == b->draw.prim && a->draw.itype == b->draw.itype &&
+           a->draw.count == b->draw.count && a->draw.base_vertex == b->draw.base_vertex &&
+           a->draw.base_instance == b->draw.base_instance;
+}
+
+static int same_joint_input(const VkSceneVertexInput *a, const VkSceneVertexInput *b) {
+    return a->buffer == b->buffer && a->offset == b->offset && a->size == b->size &&
+           a->attribute == b->attribute && a->stride == b->stride;
+}
+
+// Camera and cascade position inputs must belong to the same submission.
+static const SceneDraw *matched_position(const SceneDraw *shadow, const float *c4, uint64_t family) {
+    for (unsigned i = 0; i < capture.synced; ++i) {
+        const SceneDraw *camera = &capture.draw[i];
+        if (camera->shader == family && camera->fence == shadow->fence &&
+            camera->pass < shadow->pass && camera->shape_address == shadow->shape_address &&
+            camera->skeleton_address == shadow->skeleton_address && camera->skeleton_size == shadow->skeleton_size &&
+            same_mesh(camera, shadow) && same_joint_input(&camera->joints, &shadow->joints) &&
+            (camera->have & shadow->have & 8) &&
+            !memcmp(camera->object_origin, shadow->object_origin, sizeof camera->object_origin) &&
+            !memcmp(camera->object, shadow->object, sizeof camera->object) &&
+            !memcmp(camera->camera, c4, 12 * sizeof(float)) &&
+            !memcmp(camera->camera + 28, c4 + 28, 16 * sizeof(float)))
+            return camera;
+    }
+    return NULL;
+}
+
+static int rigid_transform(const SceneDraw *d, const float eye[4], VkTransformMatrixKHR *transform) {
+    for (unsigned i = 0; i < 3; i++) {
+        float *row = transform->matrix[i];
+        memcpy(row, d->object + i * 4, 4 * sizeof(float));
+        row[3] += d->object_origin[i] - eye[i];
+        if (!(fabsf(sun_dot(row, row) - 1) < 1e-3f && fabsf(row[3]) < 10000))
+            return 0;
+        for (unsigned j = 0; j < i; j++)
+            if (!(fabsf(sun_dot(row, transform->matrix[j])) < 1e-3f)) return 0;
+    }
+    return 1;
+}
+
+static int rigid_continuity(const SceneDraw *d) {
+    if (!tracked_rigid.shape_address || tracked_rigid.shader != d->shader || !same_mesh(d, &tracked_rigid))
+        return 0;
+    // The two uniform copies for one c7 shape are one 256-byte block apart.
+    uint64_t a = tracked_rigid.shape_address, b = d->shape_address;
+    return a == b || a == b + 256 || b == a + 256;
+}
+
+static int opacity_current(const SceneDraw *draw) {
+    // The draw's image and view stay alive through the submit fence. Slot reuse and image rewrites
+    // invalidate the opacity sample even if a later descriptor happens to name the same view.
+    const VkTexImage *image = draw->opacity_image;
+    vk_texture_lock();
+    int valid = !image->gone && !image->gpu_owned &&
+        draw->opacity_token == vk_texture_slot_token(NVN_HANDLE_TEX(draw->opacity_handle)) &&
+        draw->opacity.sampler == vk_sampler_by_id_locked(NVN_HANDLE_SAMP(draw->opacity_handle));
+    if (valid) {
+        uint32_t uploads;
+        int last_change, written;
+        vk_texture_debug(image, &uploads, &last_change, &written);
+        valid = uploads == draw->opacity_uploads && !written;
+    }
+    vk_texture_unlock();
+    return valid;
 }
 
 VkImageView vk_scene_capture_sun(VkExec *ex, const float *c4, const VkTexImage *device,
@@ -309,9 +473,26 @@ VkImageView vk_scene_capture_sun(VkExec *ex, const float *c4, const VkTexImage *
         world_sun[i] = sun_dot(row, params.sun);
     }
     if (!(world_sun[1] > 0)) return VK_NULL_HANDLE;
+    const SceneDraw *probe = NULL;
+    if (vk_rt04_capture && !vk_rt03_timing && vk_rt04_probe_indices) {
+        for (unsigned i = 0; i < capture.synced; ++i) {
+            const SceneDraw *d = &capture.draw[i];
+            if (d->fence != ex->fence || d->width != 1600 || d->height != 896 ||
+                (d->shader != RIGID_VS && d->shader != SKINNED_CAMERA_VS) ||
+                (unsigned)d->draw.count != vk_rt04_probe_indices)
+                continue;
+            if (probe) return VK_NULL_HANDLE;
+            probe = d;
+        }
+        if (!probe) return VK_NULL_HANDLE;
+        params.debug = VK_SUN_DEBUG_MOTION;
+    }
     VkSunCaster casters[VK_SUN_MAX_DRAWS];
     uint32_t draws = 0, triangles = 0, omitted = capture.budget;
     int matched_camera = 0;
+    unsigned posed = 0, unmatched_pose = 0;
+    const SceneDraw *rigid_draw = NULL;
+    VkSunRigid rigid = {0};
     for (unsigned i = 0; i < capture.synced; i++) {
         const SceneDraw *d = &capture.draw[i];
         if (d->fence != ex->fence) continue;
@@ -320,7 +501,17 @@ VkImageView vk_scene_capture_sun(VkExec *ex, const float *c4, const VkTexImage *
             d->viewport.minDepth == 0 && d->viewport.maxDepth == 1 &&
             !memcmp(d->camera, c4, 12 * sizeof(float)) && !memcmp(d->camera + 28, proj, 16 * sizeof(float)))
             matched_camera = 1;
-        if (d->width != 800 || d->height != 800) continue;
+        if (d->width != 800 || d->height != 800 || d->masked) continue;
+        const SceneDraw *pose = NULL;
+        if (d->shader == SKINNED_CASCADE_VS) {
+            pose = matched_position(d, c4, SKINNED_CAMERA_VS);
+            if (!pose || d->viewport.height != -800 || d->viewport.width != 800) {
+                unmatched_pose++;
+                continue;
+            }
+        }
+        if (probe && (pose ? pose : matched_position(d, c4, RIGID_VS)) != probe)
+            continue;
         if (!(sun_dot(d->camera + 8, world_sun) > .9998f)) {
             rt_log("rt03: caster and receiver sunlight directions differ");
             return VK_NULL_HANDLE;
@@ -331,23 +522,97 @@ VkImageView vk_scene_capture_sun(VkExec *ex, const float *c4, const VkTexImage *
             omitted++;
             continue;
         }
+        VkTransformMatrixKHR transform;
+        if (vk_rt04_tracking && d->shader != SKINNED_CASCADE_VS && d->layer == 0 && !d->restart &&
+            d->draw.prim == NVN_DRAW_PRIMITIVE_TRIANGLES && count <= VK_SUN_MAX_RIGID_TRIANGLES &&
+            (!rigid_draw || (!rigid_continuity(rigid_draw) && rigid_continuity(d))) &&
+            matched_position(d, c4, RIGID_VS) && rigid_transform(d, eye, &transform)) {
+            rigid_draw = d;
+            rigid = (VkSunRigid){transform, draws, rigid_generation + !rigid_continuity(d)};
+        }
         VkSunCaster *caster = &casters[draws++];
+        *caster = (VkSunCaster){0};
         memcpy(caster->clip_from_world_rows, d->camera + 12, sizeof caster->clip_from_world_rows);
+        if (pose) {
+            // Perspective clip W is -view Z. Decode relative to the eye without inverting a world-space VP.
+            for (unsigned row = 0; row < 3; ++row) {
+                float *clip_to_eye = caster->posed_clip_to_eye_rows + row * 4;
+                clip_to_eye[0] = params.world_from_view[row][0] / proj[0];
+                clip_to_eye[1] = params.world_from_view[row][1] / proj[5];
+                clip_to_eye[3] = -params.world_from_view[row][2];
+            }
+            caster->pose[0] = (uint32_t)(pose->offset / 16);
+            caster->pose[1] = POSITION_BYTES / 4 + (unsigned)(pose - capture.draw);
+            caster->pose[2] = d->cull;
+            caster->pose[3] = d->front_cw;
+        }
         caster->range[0] = triangles;
         caster->range[1] = count;
         caster->range[2] = (uint32_t)(d->offset / 16);
         caster->range[3] = POSITION_BYTES / 4 + i;
         triangles += count;
+        posed += d->shader == SKINNED_CASCADE_VS;
+        if (probe) {
+            rt_log("rt04: motion proof camera draw %u, cascade draw %u, %u triangle slots",
+                   (unsigned)(probe - capture.draw), i, count);
+            break;
+        }
     }
+    if (vk_rt04_capture) rt_log("rt04: %u posed caster draws, %u without matching raster pose", posed, unmatched_pose);
     if (!matched_camera || !draws) {
         rt_log("rt03: caster capture has %u sunlight draws and %s matching receiver camera",
                draws, matched_camera ? "a" : "no");
         return VK_NULL_HANDLE;
     }
-    // A bounded set of proven opaque casters can only add shadow. Rays with no hit keep the raster visibility.
+    const SceneDraw *material = NULL;
+    uint32_t opaque = triangles, cutout_draws = 0;
+    if (vk_rt04_capture && !probe) {
+        for (unsigned i = 0; i < capture.synced; ++i) {
+            SceneDraw *d = &capture.draw[i];
+            if (!d->masked || d->fence != ex->fence || d->viewport.x != 0 || d->viewport.y != 800 ||
+                d->viewport.width != 800 || d->viewport.height != -800 || !d->minus_w ||
+                d->viewport.minDepth != 0 || d->viewport.maxDepth != 1 ||
+                !(sun_dot(d->camera + 8, world_sun) > .9998f) || !opacity_current(d))
+                continue;
+            // All cutout primitives in this diagnostic share one actual raster view, sampler and cutoff.
+            if (material && (material->opacity.imageView != d->opacity.imageView ||
+                             material->opacity.sampler != d->opacity.sampler || material->alpha_cutoff != d->alpha_cutoff))
+                continue;
+            uint32_t count = (uint32_t)(d->capacity / 96);
+            if (!count || draws == VK_SUN_MAX_DRAWS || count > VK_SUN_MAX_TRIANGLES - triangles ||
+                count > VK_SUN_MAX_CUTOUT_TRIANGLES - (triangles - opaque)) {
+                omitted++;
+                continue;
+            }
+            material = d;
+            d->ray_cutout = 1;
+            VkSunCaster *caster = &casters[draws++];
+            *caster = (VkSunCaster){0};
+            memcpy(caster->clip_from_world_rows, d->camera + 12, sizeof caster->clip_from_world_rows);
+            caster->range[0] = triangles;
+            caster->range[1] = count;
+            caster->range[2] = (uint32_t)(d->offset / 16);
+            caster->range[3] = POSITION_BYTES / 4 + i;
+            triangles += count;
+            cutout_draws++;
+        }
+        if (material) params.sun[3] = material->alpha_cutoff;
+        params.debug = vk_rt03_timing ? 0 : VK_SUN_DEBUG_CUTOUT;
+        rt_log("rt04: %u cutout caster draws, %u cutout triangle slots", cutout_draws, triangles - opaque);
+    }
+    // Rays with no verified hit keep the raster visibility.
     if (omitted) rt_log("rt03: %u over-budget draws omitted from the bounded caster set", omitted);
-    return vk_sun_shadow_record(ex, casters, draws, triangles, capture.buffer, POSITION_BYTES + DRAW_LIMIT * 4,
-                                eye, &params, device, linear, light);
+    VkImageView result = vk_sun_shadow_record(ex, casters, draws, triangles, opaque,
+        material ? &material->opacity : NULL, rigid_draw ? &rigid : NULL,
+        capture.buffer, POSITION_BYTES + DRAW_LIMIT * 4, eye, &params, device, linear, light);
+    if (result && rigid_draw) {
+        tracked_rigid = *rigid_draw;
+        rigid_generation = rigid.generation;
+    } else if (vk_rt04_tracking) {
+        if (tracked_rigid.shape_address) rt_log("rt04: rigid caster retired from generation %u", rigid_generation);
+        tracked_rigid.shape_address = 0;
+    }
+    return result;
 }
 
 static int write_bytes(const char *path, const void *bytes, size_t count) {
@@ -359,37 +624,52 @@ static int write_bytes(const char *path, const void *bytes, size_t count) {
 
 static int write_capture(const char *directory) {
     char path[600];
-    snprintf(path, sizeof path, "%s/rt02.csv", directory);
+    const char *stem = vk_rt04_capture ? "rt04" : "rt02";
+    snprintf(path, sizeof path, "%s/%s.csv", directory, stem);
     FILE *meta = fopen(path, "w");
     if (!meta) return 0;
     int ok = fprintf(meta, "draw,pass,fence,layer,w,h,shader,prim,itype,count,base,instance,instances,restart,"
-                    "ib,vb,vbsize,va,stride,cam,clip_bytes,have,x,y,vpw,vph,near,far,minus_w\n") > 0;
+                    "ib,vb,vbsize,va,stride,cam,clip_bytes,have,x,y,vpw,vph,near,far,minus_w%s\n",
+                    vk_rt04_capture ? ",shape,skeleton,skeleton_size,origin_x,origin_y,origin_z,masked,texture,alpha_cutoff,ray_cutout" : "") > 0;
     for (unsigned i = 0; ok && i < capture.draws; ++i) {
         const SceneDraw *d = &capture.draw[i];
         uint32_t size;
         memcpy(&size, capture.map + POSITION_BYTES + i * sizeof size, sizeof size);
-        if (size > d->capacity || size % 48) {
+        if (size > d->capacity || size % (d->masked ? 96u : 48u)) {
             ok = 0;
             break;
         }
         if (!size) continue;
-        snprintf(path, sizeof path, "%s/rt02-%03u.clip", directory, i);
+        snprintf(path, sizeof path, "%s/%s-%03u.clip", directory, stem, i);
         ok = write_bytes(path, capture.map + d->offset, size);
-        snprintf(path, sizeof path, "%s/rt02-%03u.ubo", directory, i);
+        snprintf(path, sizeof path, "%s/%s-%03u.ubo", directory, stem, i);
         float constants[88] = {0};
         memcpy(constants, d->camera, sizeof d->camera);
         memcpy(constants + 72, d->object, sizeof d->object);
         ok = ok && write_bytes(path, constants, sizeof constants);
         ok = ok && fprintf(meta, "%u,%u,%llu,%u,%u,%u,%016llx,%d,%d,%d,%d,%d,%d,%u,%llx,%llx,%llu,%x,%u,%llx,"
-            "%u,%u,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%u\n",
+            "%u,%u,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%u",
             i, d->pass, (unsigned long long)d->fence, d->layer, d->width, d->height, (unsigned long long)d->shader,
             d->draw.prim, d->draw.itype, d->draw.count, d->draw.base_vertex, d->draw.base_instance, d->draw.instances,
             d->restart, (unsigned long long)d->index_address, (unsigned long long)d->vertex_address,
             (unsigned long long)d->vertex_bytes, d->attribute, d->stride, (unsigned long long)d->camera_address,
             size, d->have, d->viewport.x, d->viewport.y, d->viewport.width, d->viewport.height,
             d->viewport.minDepth, d->viewport.maxDepth, d->minus_w) > 0;
+        if (vk_rt04_capture)
+            ok = ok && fprintf(meta, ",%llx,%llx,%u,%.9g,%.9g,%.9g,%u,%llx,%.9g,%u", (unsigned long long)d->shape_address,
+                               (unsigned long long)d->skeleton_address, d->skeleton_size,
+                               d->object_origin[0], d->object_origin[1], d->object_origin[2], d->masked,
+                               (unsigned long long)d->opacity_handle, d->alpha_cutoff, d->ray_cutout) > 0;
+        ok = ok && fputc('\n', meta) != EOF;
     }
     return fclose(meta) == 0 && ok;
+}
+
+void vk_scene_capture_reset(void) {
+    if (!vk_sun_shadow_reset()) tracked_rigid.shape_address = 0;
+    capture.used = 0;
+    capture.draws = capture.synced = capture.layout = capture.indirect = capture.non_indexed = 0;
+    capture.topology = capture.range = capture.uniforms = capture.budget = 0;
 }
 
 void vk_scene_capture_finish(const char *directory) {

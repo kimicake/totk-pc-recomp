@@ -1,3 +1,4 @@
+#include <limits.h>
 // TOTK_DUMP=<frame>: a frame dump for the Vulkan back end, which RenderDoc cannot capture (it hides
 // VK_EXT_external_memory_host). Between presents frame-1 and frame, the replay's command buffers also copy, after each
 // render pass, its colour and depth targets and, after each dispatch, the storage images it writes into host buffers;
@@ -48,6 +49,11 @@ static uint64_t dump_frame, log_from;   // log_from: TOTK_DUMP_LOG, first frame 
 static int64_t geometry_world_us;
 static int rt03_capture, rt03_shadows;
 int vk_rt03_ready, vk_rt03_timing, vk_rt03_warm;
+int vk_rt04_capture, vk_rt04_tracking;
+unsigned vk_rt04_probe_indices;
+static int64_t rt04_times[8];
+static unsigned rt04_steps, rt04_step;
+static uint64_t rt04_previous_fence;
 static int geometry_started;   // 1: capture buffer ready, -1: capture declined
 static char dir[400];
 static FILE *passes_f, *images_f;
@@ -329,7 +335,7 @@ static const char *copy_region(VkExec *ex, VkImage image, VkFormat vf, VkImageAs
              (((f->vk == VK_FORMAT_D32_SFLOAT || f->vk == VK_FORMAT_R32_SFLOAT) && w == 1600 && h == 896) ||
               (rt03_shadows && (!strcmp(name, "rt03-raster-light") || !strcmp(name, "rt03-corrected-light") ||
                                !strcmp(name, "rt03-ray-status") || !strcmp(name, "rt03-light-material") ||
-                               !strncmp(name, "rt03-filter-", 12))));
+                               !strncmp(name, "rt03-filter-", 12) || !strcmp(name, "rt04-cutout-status"))));
     snprintf(j->name, sizeof j->name, "%s", name);
     VkMemoryBarrier2 pre = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                             .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -857,6 +863,10 @@ static void rt03_lighting_end(VkExec *ex, int pass) {
             const char *status = copy_out(ex, vk_sun_shadow_image(1), VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
                                           0, 0, 800, 448, 1, "rt03-ray-status");
             if (before || after || status) rt_log("rt03: sunlight image capture failed");
+            VkImage cutout = vk_sun_cutout_image();
+            if (cutout && !vk_rt04_probe_indices && copy_out(ex, cutout, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
+                                   0, 0, 800, 448, 1, "rt04-cutout-status"))
+                rt_log("rt04: cutout decision capture failed");
         }
     }
     rt03_frame.last_filter = 0;
@@ -888,7 +898,7 @@ static int rt03_clamped_sampler(uint64_t texture, samp_par *sampler) {
 }
 
 int vk_rt03_sun_pending(const VkExec *ex, const VkPipeState *state) {
-    return vk_rt03_ready && ex->fence == rt03_frame.fence && ex->pass_w == 1600 && ex->pass_h == 896 &&
+    return vk_rt03_ready && !vk_rt04_probe_indices && ex->fence == rt03_frame.fence && ex->pass_w == 1600 && ex->pass_h == 896 &&
            ex->color[0].image == rt03_frame.scene && ex->depth.format == VK_FORMAT_D16_UNORM &&
            shader_hash(state->fs) == 0xf56c3234f86cdd83ull;
 }
@@ -1183,24 +1193,54 @@ out:
 
 static void make_dirs(char *path) { plat_file_mkdir_p(path); }
 
+static unsigned capture_times(const char *value, int64_t *times, unsigned limit) {
+    unsigned count = 0;
+    for (; count < limit; count++) {
+        char *end;
+        unsigned long long ms = strtoull(value, &end, 10);
+        if (end == value || !ms || ms > 3600000 || (*end && *end != ',')) return 0;
+        int64_t us = (int64_t)ms * 1000;
+        if (count && us <= times[count - 1]) return 0;
+        times[count] = us;
+        if (!*end) return count + 1;
+        value = end + 1;
+    }
+    return 0;
+}
+
 void vk_dump_init(void) {
     const char *d = cfg_get("TOTK_DUMP_DIR");
     const char *shadow = cfg_get("TOTK_DUMP_RT03");
-    const char *geometry = shadow && *shadow ? shadow : cfg_get("TOTK_DUMP_RT02");
+    const char *dynamic = cfg_get("TOTK_DUMP_RT04");
+    const char *geometry = dynamic && *dynamic ? dynamic :
+                           shadow && *shadow ? shadow : cfg_get("TOTK_DUMP_RT02");
     if (geometry && *geometry) {
-        char *end;
-        unsigned long long ms = strtoull(geometry, &end, 10);
-        if (*end || !ms || ms > 3600000) rt_log("rt02 capture: specify 1 to 3600000 world milliseconds");
+        int rt04 = dynamic && *dynamic;
+        rt04_steps = capture_times(geometry, rt04_times, rt04 ? sizeof rt04_times / sizeof *rt04_times : 1);
+        if (!rt04_steps)
+            rt_log("rt02 capture: specify 1 to 3600000 world milliseconds");
+        else if (rt04_steps > 1 && !(cfg_get("TOTK_RT03_TIMING") && cfg_bool("TOTK_RT03_TIMING")))
+            rt_log("rt04: multiple capture times require TOTK_RT03_TIMING=1");
         else if (!vk_scene_capture_supported()) rt_log("rt02 capture: unsupported game, device or replay settings");
         else if (!vk_scene_output_path(d, dir, sizeof dir, 1))
             rt_log("rt02 capture: cannot create a fresh output directory under the executable's build directory");
         else {
-            geometry_world_us = (int64_t)ms * 1000;
-            rt03_capture = shadow && *shadow;
-            rt03_shadows = rt03_capture && cfg_get("TOTK_RT03_SHADOWS") && cfg_bool("TOTK_RT03_SHADOWS");
+            geometry_world_us = rt04_times[0];
+            vk_rt04_capture = rt04;
+            vk_rt04_tracking = rt04_steps > 1;
+            int timing = cfg_get("TOTK_RT03_TIMING") && cfg_bool("TOTK_RT03_TIMING");
+            const char *probe = rt04 && !timing ? cfg_get("TOTK_RT04_PROBE_INDICES") : NULL;
+            if (probe && *probe) {
+                char *end;
+                unsigned long count = strtoul(probe, &end, 10);
+                vk_rt04_probe_indices = !*end && count > 0 && count <= INT_MAX ? (unsigned)count : UINT_MAX;
+            }
+            rt03_capture = vk_rt04_capture || (shadow && *shadow);
+            const char *apply = vk_rt04_capture ? "TOTK_RT04_SHADOWS" : "TOTK_RT03_SHADOWS";
+            rt03_shadows = vk_rt04_probe_indices || (rt03_capture && cfg_get(apply) && cfg_bool(apply));
         }
     }
-    if (shadow && *shadow && !rt03_capture) return;
+    if (((dynamic && *dynamic) || (shadow && *shadow)) && !rt03_capture) return;
     const char *e = cfg_get("TOTK_DUMP");
     dump_frame = geometry_world_us ? UINT64_MAX : e && *e ? strtoull(e, NULL, 10) : 0;
     if (!dump_frame) return;
@@ -1266,6 +1306,12 @@ void vk_dump_present(uint64_t frame) {
     if (geometry_world_us && dump_frame == UINT64_MAX) {
         int64_t world_us = frame_step_world_us();
         if (world_us >= geometry_world_us) {
+            if (rt04_previous_fence) {
+                // The cache is bounded to one allocation, so never overwrite an in-flight frame.
+                if (vk_sync_fence_done() < rt04_previous_fence) return;
+                vk_scene_capture_reset();
+                rt04_previous_fence = 0;
+            }
             dump_frame = frame + 1;
             if (vk_rt03_timing) vk_dump_armed = 1;
         }
@@ -1277,7 +1323,17 @@ void vk_dump_present(uint64_t frame) {
     finished = 1;
     plat_mutex_unlock(&rec_lock);
     if (vk_rt03_timing) {
-        vk_rt03_ready = vk_dump_armed = vk_rt03_timing = 0;
+        vk_rt03_ready = vk_dump_armed = 0;
+        if (vk_rt04_tracking && ++rt04_step < rt04_steps) {
+            rt04_previous_fence = vk_sync_issued();
+            geometry_world_us = rt04_times[rt04_step];
+            geometry_started = finished = seq = 0;
+            dump_frame = UINT64_MAX;
+            rt03_frame = (typeof(rt03_frame)){0};
+            rt03_light = (typeof(rt03_light)){0};
+            return;
+        }
+        vk_rt03_timing = 0;
         // The selected present follows every replay submission that can read these resources.
         vk_completion_add(vk_sync_issued(), rt03_timing_complete, NULL);
         return;

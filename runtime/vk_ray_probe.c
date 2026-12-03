@@ -100,10 +100,10 @@ static VkResult ray_buffer(RayProbe *p, RayBuffer *b, VkDeviceSize size, VkBuffe
     return VK_SUCCESS;
 }
 
-static int ray_structure(RayProbe *p, RayStructure *as, VkAccelerationStructureBuildGeometryInfoKHR *build,
-                         uint32_t count) {
+static int ray_structure_sized(RayProbe *p, RayStructure *as, VkAccelerationStructureBuildGeometryInfoKHR *build,
+                               const uint32_t *counts) {
     VkAccelerationStructureBuildSizesInfoKHR size = {.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
-    p->sizes(p->ctx->device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, build, &count, &size);
+    p->sizes(p->ctx->device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, build, counts, &size);
     CHECK(ray_buffer(p, &as->storage, size.accelerationStructureSize,
                      VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                      0, 0));
@@ -120,6 +120,11 @@ static int ray_structure(RayProbe *p, RayStructure *as, VkAccelerationStructureB
     build->dstAccelerationStructure = as->handle;
     build->scratchData.deviceAddress = as->scratch.address;
     return 1;
+}
+
+static int ray_structure(RayProbe *p, RayStructure *as, VkAccelerationStructureBuildGeometryInfoKHR *build,
+                         uint32_t count) {
+    return ray_structure_sized(p, as, build, &count);
 }
 
 static int ray_pipeline(RayProbe *p) {
@@ -373,6 +378,8 @@ int probe_ray_query(void) {
 
 enum {
     SCENE_MAGIC = 0x32305452u,   // "RT02" little endian
+    DYNAMIC_SCENE_MAGIC = 0x34305452u,   // "RT04" little endian
+    DYNAMIC_SCENE_MAX_STEPS = 16,
     SCENE_TRIANGLE_LIMIT = 262144,
     SCENE_RAY_LIMIT = 131072,
     SCENE_GROUP_SIZE = 32,
@@ -400,8 +407,13 @@ static void scene_timestamps(RayProbe *p) {
     p->timestamp_mask = bits >= 64 ? UINT64_MAX : (1ull << bits) - 1;
 }
 
-static int scene_trace(RayProbe *p, const RayTriangle *geometry, uint32_t triangles,
-                       const SceneRay *sample, uint32_t rays, RayHit *results) {
+typedef struct {
+    VkAccelerationStructureGeometryKHR mesh, instance;
+    VkAccelerationStructureBuildGeometryInfoKHR blas, tlas;
+    VkDeviceAddress mesh_address;
+} SceneBuild;
+
+static int scene_prepare(RayProbe *p, SceneBuild *scene, uint32_t triangles, uint32_t rays) {
     VkCtx *c = p->ctx;
     VkPhysicalDeviceAccelerationStructurePropertiesKHR as = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
@@ -409,7 +421,7 @@ static int scene_trace(RayProbe *p, const RayTriangle *geometry, uint32_t triang
     vkGetPhysicalDeviceProperties2(c->phys, &props);
     uint32_t groups = (rays + SCENE_GROUP_SIZE - 1) / SCENE_GROUP_SIZE;
     if (triangles > as.maxPrimitiveCount || groups > c->props.limits.maxComputeWorkGroupCount[0] ||
-        (VkDeviceSize)rays * sizeof *sample > c->props.limits.maxStorageBufferRange) {
+        (VkDeviceSize)rays * sizeof(SceneRay) > c->props.limits.maxStorageBufferRange) {
         puts("probe-ray-scene: scene exceeds device limits");
         return 0;
     }
@@ -417,56 +429,74 @@ static int scene_trace(RayProbe *p, const RayTriangle *geometry, uint32_t triang
     const VkBufferUsageFlags input = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
                                      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     const VmaAllocationCreateFlags upload = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
-    const VkDeviceSize vertex_bytes = (VkDeviceSize)triangles * sizeof *geometry;
-    const VkDeviceSize ray_bytes = (VkDeviceSize)rays * sizeof *sample;
-    const VkDeviceSize result_bytes = (VkDeviceSize)rays * sizeof *results;
-    uint64_t start = kern_now_ns();
+    const VkDeviceSize vertex_bytes = (VkDeviceSize)triangles * sizeof(RayTriangle);
+    const VkDeviceSize ray_bytes = (VkDeviceSize)rays * sizeof(SceneRay);
+    const VkDeviceSize result_bytes = (VkDeviceSize)rays * sizeof(RayHit);
     CHECK(ray_buffer(p, &p->vertices, vertex_bytes, input, upload, 4));
     CHECK(ray_buffer(p, &p->instances, sizeof(VkAccelerationStructureInstanceKHR), input, upload, 16));
     CHECK(ray_buffer(p, &p->rays, ray_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, upload, 0));
     CHECK(ray_buffer(p, &p->output, result_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                      VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT, 0));
-    VkAccelerationStructureGeometryKHR mesh = {.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+    scene->mesh = (VkAccelerationStructureGeometryKHR){.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
         .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR, .flags = VK_GEOMETRY_OPAQUE_BIT_KHR,
         .geometry.triangles = {.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
             .vertexFormat = VK_FORMAT_R32G32B32_SFLOAT, .vertexData.deviceAddress = p->vertices.address,
             .vertexStride = 3 * sizeof(float), .maxVertex = triangles * 3 - 1, .indexType = VK_INDEX_TYPE_NONE_KHR}};
-    VkAccelerationStructureGeometryKHR instance = {.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+    scene->instance = (VkAccelerationStructureGeometryKHR){.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
         .geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR,
         .geometry.instances = {.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR,
             .data.deviceAddress = p->instances.address}};
-    VkAccelerationStructureBuildGeometryInfoKHR blas = {
+    scene->blas = (VkAccelerationStructureBuildGeometryInfoKHR){
         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
         .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
-        .flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR, .geometryCount = 1, .pGeometries = &mesh},
-        tlas = blas;
-    tlas.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-    tlas.pGeometries = &instance;
-    if (!ray_structure(p, &p->blas, &blas, triangles) || !ray_structure(p, &p->tlas, &tlas, 1) ||
+        .flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR,
+        .geometryCount = 1, .pGeometries = &scene->mesh};
+    scene->tlas = scene->blas;
+    scene->tlas.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+    scene->tlas.pGeometries = &scene->instance;
+    if (!ray_structure(p, &p->blas, &scene->blas, triangles) || !ray_structure(p, &p->tlas, &scene->tlas, 1) ||
         !ray_pipeline(p) || !ray_commands(p)) return 0;
     VkAccelerationStructureDeviceAddressInfoKHR address = {
         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, .accelerationStructure = p->blas.handle};
-    VkDeviceAddress mesh_address = p->address(c->device, &address);
-    if (!mesh_address) return 0;
-    const VkAccelerationStructureInstanceKHR identity = {
-        .transform = {.matrix = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}},
-        .mask = 0xff, .accelerationStructureReference = mesh_address};
-    CHECK(vmaCopyMemoryToAllocation(c->vma, geometry, p->vertices.allocation, p->vertices.offset, vertex_bytes));
-    CHECK(vmaCopyMemoryToAllocation(c->vma, &identity, p->instances.allocation, p->instances.offset, sizeof identity));
+    scene->mesh_address = p->address(c->device, &address);
+    scene_timestamps(p);
+    return scene->mesh_address != 0;
+}
+
+static int scene_step(RayProbe *p, SceneBuild *scene, const RayTriangle *geometry, uint32_t triangles,
+                      VkTransformMatrixKHR transform, int active, const SceneRay *sample, uint32_t rays,
+                      RayHit *results) {
+    VkCtx *c = p->ctx;
+    unsigned groups = (rays + SCENE_GROUP_SIZE - 1) / SCENE_GROUP_SIZE;
+    const VkDeviceSize ray_bytes = (VkDeviceSize)rays * sizeof *sample;
+    const VkDeviceSize result_bytes = (VkDeviceSize)rays * sizeof *results;
+    uint64_t start = kern_now_ns();
+    const VkAccelerationStructureInstanceKHR instance = {
+        .transform = transform, .mask = 0xff, .accelerationStructureReference = scene->mesh_address};
+    if (triangles) {
+        scene->mesh.geometry.triangles.maxVertex = triangles * 3 - 1;
+        CHECK(vmaCopyMemoryToAllocation(c->vma, geometry, p->vertices.allocation, p->vertices.offset,
+                                        (VkDeviceSize)triangles * sizeof *geometry));
+    }
+    CHECK(vmaCopyMemoryToAllocation(c->vma, &instance, p->instances.allocation, p->instances.offset, sizeof instance));
     CHECK(vmaCopyMemoryToAllocation(c->vma, sample, p->rays.allocation, 0, ray_bytes));
+    if (p->dispatches) {
+        CHECK(vkResetCommandPool(c->device, p->commands, 0));
+        CHECK(vkResetFences(c->device, 1, &p->fence));
+    }
 
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-    scene_timestamps(p);
     CHECK(vkBeginCommandBuffer(p->cb, &begin));
     if (p->timestamps) {
         vkCmdResetQueryPool(p->cb, p->timestamps, 0, 3);
         vkCmdWriteTimestamp2(p->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, p->timestamps, 0);
     }
     ray_barrier(p->cb, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_WRITE_BIT, BUILD, VK_ACCESS_2_SHADER_READ_BIT);
-    ray_build(p, &blas, triangles);
+    if (triangles) ray_build(p, &scene->blas, triangles);
+    // A TLAS still reads the previous BLAS when only the transform changes.
     ray_barrier(p->cb, BUILD, AS_WRITE, BUILD, AS_READ);
-    ray_build(p, &tlas, 1);
+    ray_build(p, &scene->tlas, active ? 1 : 0);
     ray_barrier(p->cb, BUILD, AS_WRITE, COMPUTE, AS_READ);
     if (p->timestamps) vkCmdWriteTimestamp2(p->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, p->timestamps, 1);
     ray_barrier(p->cb, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_WRITE_BIT, COMPUTE, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
@@ -489,6 +519,14 @@ static int scene_trace(RayProbe *p, const RayTriangle *geometry, uint32_t triang
                ((tick[1] - tick[0]) & p->timestamp_mask) * ms, ((tick[2] - tick[1]) & p->timestamp_mask) * ms);
     }
     return 1;
+}
+
+static int scene_trace(RayProbe *p, const RayTriangle *geometry, uint32_t triangles,
+                       const SceneRay *sample, uint32_t rays, RayHit *results) {
+    SceneBuild scene;
+    const VkTransformMatrixKHR identity = {.matrix = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
+    return scene_prepare(p, &scene, triangles, rays) &&
+           scene_step(p, &scene, geometry, triangles, identity, 1, sample, rays, results);
 }
 
 static int finite_component(float value) { return fabsf(value) <= 1000000.0f; }
@@ -516,6 +554,54 @@ static void scene_retire(RayProbe *p) {
     printf("probe-ray-scene: retired %u acceleration structures, 0 scene buffers retained\n", structures);
 }
 
+static int scene_transform_valid(const VkTransformMatrixKHR *transform) {
+    for (unsigned i = 0; i < 3; ++i)
+        for (unsigned j = 0; j < 4; ++j)
+            if (!finite_component(transform->matrix[i][j])) return 0;
+    const float *a = transform->matrix[0], *b = transform->matrix[1], *c = transform->matrix[2];
+    float det = a[0] * (b[1] * c[2] - b[2] * c[1]) + a[1] * (b[2] * c[0] - b[0] * c[2]) +
+                a[2] * (b[0] * c[1] - b[1] * c[0]);
+    return isfinite(det) && fabsf(det) > 1e-8f;
+}
+
+static int scene_dynamic(RayProbe *p, FILE *f, uint32_t capacity, uint32_t rays, uint32_t steps,
+                         RayTriangle *geometry, SceneRay *sample, RayHit *results) {
+    SceneBuild scene;
+    if (!scene_prepare(p, &scene, capacity, rays)) return 0;
+    uint32_t last_generation = 0, last_count = 0, rebuilds = 0, reuses = 0, empty = 0;
+    for (uint32_t step = 0; step < steps; ++step) {
+        uint32_t fields[2];  // Generation zero removes the instance. Count zero reuses the active generation.
+        VkTransformMatrixKHR transform;
+        if (fread(fields, sizeof fields, 1, f) != 1 || fread(&transform, sizeof transform, 1, f) != 1)
+            return 0;
+        uint32_t generation = fields[0], count = fields[1];
+        if ((!generation && count) || (generation && generation < last_generation) ||
+            (generation > last_generation && !count) ||
+            (generation && generation == last_generation && (!last_count || (count && count != last_count))))
+            return 0;
+        if (count > capacity ||
+            !scene_transform_valid(&transform) || fread(geometry, sizeof *geometry, count, f) != count ||
+            fread(sample, sizeof *sample, rays, f) != rays || !valid_scene_input(geometry, count, sample, rays))
+            return 0;
+        if (!scene_step(p, &scene, geometry, count, transform, generation != 0, sample, rays,
+                        results + (size_t)step * rays)) return 0;
+        if (generation) {
+            last_generation = generation;
+            if (count) last_count = count;
+            rebuilds += count != 0;
+            reuses += count == 0;
+        } else {
+            last_count = 0;
+            empty++;
+        }
+        printf("probe-ray-scene: step %u instance generation %u %s\n", step, generation,
+               count ? "built" : generation ? "reused" : "removed");
+    }
+    printf("probe-ray-scene: %u BLAS builds, %u BLAS reuses, %u empty TLAS builds, %u TLAS builds in all\n",
+           rebuilds, reuses, empty, steps);
+    return 1;
+}
+
 static int scene_file(VkCtx *c, const char *input, const char *output) {
     char destination[PLAT_PATH_MAX];
     if (!vk_scene_output_path(output, destination, sizeof destination, 0)) {
@@ -525,20 +611,27 @@ static int scene_file(VkCtx *c, const char *input, const char *output) {
     FILE *f = fopen(input, "rb");
     if (!f) return 0;
     uint32_t h[4] = {0};
-    int ok = fread(h, sizeof h, 1, f) == 1 && h[0] == SCENE_MAGIC && !h[3] &&
+    int have_header = fread(h, sizeof h, 1, f) == 1;
+    int dynamic = h[0] == DYNAMIC_SCENE_MAGIC;
+    int ok = have_header && (dynamic ? h[3] && h[3] <= DYNAMIC_SCENE_MAX_STEPS : h[0] == SCENE_MAGIC && !h[3]) &&
              h[1] && h[1] <= SCENE_TRIANGLE_LIMIT && h[2] && h[2] <= SCENE_RAY_LIMIT;
+    size_t count = ok ? (size_t)h[2] * (dynamic ? h[3] : 1) : 0;
     RayTriangle *geometry = ok ? malloc(h[1] * sizeof *geometry) : NULL;
     SceneRay *sample = ok ? malloc(h[2] * sizeof *sample) : NULL;
-    RayHit *results = ok ? malloc(h[2] * sizeof *results) : NULL;
-    ok = ok && geometry && sample && results && fread(geometry, sizeof *geometry, h[1], f) == h[1] &&
-         fread(sample, sizeof *sample, h[2], f) == h[2] && fgetc(f) == EOF && !ferror(f);
-    fclose(f);
+    RayHit *results = ok ? malloc(count * sizeof *results) : NULL;
     RayProbe p = {.ctx = c, .budget = 64u << 20};
-    if (ok) ok = valid_scene_input(geometry, h[1], sample, h[2]) && scene_trace(&p, geometry, h[1], sample, h[2], results);
+    if (ok && geometry && sample && results) {
+        if (dynamic) ok = scene_dynamic(&p, f, h[1], h[2], h[3], geometry, sample, results);
+        else ok = fread(geometry, sizeof *geometry, h[1], f) == h[1] &&
+                  fread(sample, sizeof *sample, h[2], f) == h[2] && valid_scene_input(geometry, h[1], sample, h[2]);
+        ok = ok && fgetc(f) == EOF && !ferror(f);
+    } else ok = 0;
+    fclose(f);
+    if (ok && !dynamic) ok = scene_trace(&p, geometry, h[1], sample, h[2], results);
     if (ok) {
         f = fopen(destination, "wbx");
         if (f) {
-            ok = fwrite(results, sizeof *results, h[2], f) == h[2];
+            ok = fwrite(results, sizeof *results, count, f) == count;
             if (fclose(f)) ok = 0;
         } else ok = 0;
     }
@@ -584,7 +677,7 @@ int probe_ray_scene(void) {
 
 // ---- RT03 one-frame replay integration
 
-_Static_assert(sizeof(VkSunReceiverParams) == 96, "sun visibility push constants");
+_Static_assert(sizeof(VkSunReceiverParams) == 100, "sun visibility push constants");
 #define SUN_WIDTH 800u
 #define SUN_HEIGHT 448u
 
@@ -597,21 +690,34 @@ typedef struct {
 static struct {
     RayProbe scene;
     SunPipeline casters, visibility;
-    RayBuffer mode;
-    VkAccelerationStructureGeometryKHR mesh, instances;
-    VkAccelerationStructureBuildGeometryInfoKHR blas, tlas;
-    VkImage image[2];
-    VkImageView view[2];
-    VmaAllocation image_alloc[2];
+    RayBuffer mode, cutouts, rigid_vertices;
+    RayStructure rigid;
+    VkAccelerationStructureGeometryKHR mesh[2], instances, rigid_mesh;
+    VkAccelerationStructureBuildGeometryInfoKHR blas, tlas, rigid_build;
+    VkDeviceAddress rigid_address;
+    uint32_t rigid_generation, probe_triangles;
+    int rigid_action;
+    VkImage image[3];
+    VkImageView view[3];
+    VmaAllocation image_alloc[3];
     VkSampler sampler;
     PFN_vkCmdPushDescriptorSetKHR push;
     int ready, mode_copied, filter_copied, dispatched;
 } sunlight;
 
+// Span shared with sun_casters.comp. The second packed instance's mask shares word 28.
+#define SUN_CASTER_OFFSET (2 * sizeof(VkAccelerationStructureInstanceKHR))
+typedef struct {
+    float eye[4];
+    uint32_t draws, triangles, opaque, track, rigid_draw, pad[3];
+    VkTransformMatrixKHR transform;
+} SunCasterDispatch;
+_Static_assert(SUN_CASTER_OFFSET == 128 && sizeof(SunCasterDispatch) == 96, "sun caster shader layout");
+
 static int sun_pipeline(SunPipeline *p, const VkDescriptorType *types, uint32_t count, uint32_t push_bytes,
                         const uint32_t *code, size_t bytes) {
     VkDevice d = sunlight.scene.ctx->device;
-    VkDescriptorSetLayoutBinding bindings[7];
+    VkDescriptorSetLayoutBinding bindings[10];
     for (uint32_t i = 0; i < count; i++)
         bindings[i] = (VkDescriptorSetLayoutBinding){i, types[i], 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
     VkDescriptorSetLayoutCreateInfo set = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -713,7 +819,25 @@ static void sun_save_mode_slice(const char *directory, const char *name, VkDevic
     }
 }
 
+static void sun_save_probe_triangles(const char *directory) {
+    RayProbe *p = &sunlight.scene;
+    size_t bytes = sunlight.probe_triangles * 48u;
+    void *geometry = malloc(bytes);
+    if (!geometry) return;
+    if (vmaCopyAllocationToMemory(p->ctx->vma, p->vertices.allocation, p->vertices.offset, geometry, bytes) == VK_SUCCESS) {
+        char path[512];
+        snprintf(path, sizeof path, "%s/rt04-probe-triangles.raw", directory);
+        FILE *f = fopen(path, "wb");
+        if (f) {
+            fwrite(geometry, 1, bytes, f);
+            fclose(f);
+        }
+    }
+    free(geometry);
+}
+
 void vk_sun_shadow_save_mode(const char *directory) {
+    if (sunlight.probe_triangles) sun_save_probe_triangles(directory);
     if (sunlight.mode_copied) sun_save_mode_slice(directory, "rt03-sun-mode", 0, 4 * 16);
     if (sunlight.filter_copied) {
         sun_save_mode_slice(directory, "rt03-light-filter", 4 * 16, 16);
@@ -732,7 +856,10 @@ int vk_sun_shadow_prepare(void) {
     VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &limit};
     vkGetPhysicalDeviceProperties2(c->phys, &props);
     sunlight.push = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(c->device, "vkCmdPushDescriptorSetKHR");
-    if (!sunlight.push || limit.maxPrimitiveCount < VK_SUN_MAX_TRIANGLES ||
+    const uint32_t masked_capacity = vk_rt04_capture ? VK_SUN_MAX_CUTOUT_TRIANGLES : 0;
+    if (!sunlight.push || limit.maxPrimitiveCount < VK_SUN_MAX_TRIANGLES + masked_capacity ||
+        limit.maxInstanceCount < (vk_rt04_tracking ? 2u : 1u) ||
+        limit.maxGeometryCount < (masked_capacity ? 2u : 1u) ||
         c->props.limits.maxComputeWorkGroupCount[0] < VK_SUN_MAX_TRIANGLES / 64 ||
         c->props.limits.maxStorageBufferRange < (32u << 20) + 4096 || !ray_functions(p))
         return 0;
@@ -740,26 +867,43 @@ int vk_sun_shadow_prepare(void) {
     VkBufferUsageFlags build_input = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
                                      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     VmaAllocationCreateFlags upload = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
-    CHECK(ray_buffer(p, &p->vertices, VK_SUN_MAX_TRIANGLES * 48u, build_input | storage, 0, 16));
-    CHECK(ray_buffer(p, &p->rays, VK_SUN_MAX_DRAWS * sizeof(VkSunCaster), storage, upload, 0));
-    CHECK(ray_buffer(p, &p->instances, sizeof(VkAccelerationStructureInstanceKHR), build_input, upload, 16));
-    sunlight.mesh = (VkAccelerationStructureGeometryKHR){.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+    VmaAllocationCreateFlags probe = vk_rt04_probe_indices ?
+        VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT : 0;
+    CHECK(ray_buffer(p, &p->vertices, VK_SUN_MAX_TRIANGLES * 48u, build_input | storage, probe, 16));
+    VkDeviceSize caster_bytes = SUN_CASTER_OFFSET + VK_SUN_MAX_DRAWS * sizeof(VkSunCaster);
+    if (vk_rt04_tracking) {
+        CHECK(ray_buffer(p, &p->rays, caster_bytes, storage | build_input,
+                         VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT, 16));
+        CHECK(ray_buffer(p, &sunlight.rigid_vertices, VK_SUN_MAX_RIGID_TRIANGLES * 48u, storage | build_input, 0, 16));
+    } else {
+        CHECK(ray_buffer(p, &p->rays, caster_bytes, storage, upload, 0));
+        CHECK(ray_buffer(p, &p->instances, sizeof(VkAccelerationStructureInstanceKHR), build_input, upload, 16));
+    }
+    // std430 rounds the cutout record up to a multiple of 16 bytes after its screen positions.
+    CHECK(ray_buffer(p, &sunlight.cutouts, (masked_capacity ? masked_capacity : 1) * 112u, storage, 0, 0));
+    sunlight.mesh[0] = (VkAccelerationStructureGeometryKHR){.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
         .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR, .flags = VK_GEOMETRY_OPAQUE_BIT_KHR,
         .geometry.triangles = {.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
             .vertexFormat = VK_FORMAT_R32G32B32_SFLOAT, .vertexData.deviceAddress = p->vertices.address,
             .vertexStride = 16, .maxVertex = VK_SUN_MAX_TRIANGLES * 3 - 1, .indexType = VK_INDEX_TYPE_NONE_KHR}};
+    sunlight.mesh[1] = sunlight.mesh[0];
+    sunlight.mesh[1].flags = 0;
     sunlight.instances = (VkAccelerationStructureGeometryKHR){.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
         .geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR,
         .geometry.instances = {.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR,
-            .data.deviceAddress = p->instances.address}};
+            .data.deviceAddress = vk_rt04_tracking ? p->rays.address : p->instances.address}};
     sunlight.blas = (VkAccelerationStructureBuildGeometryInfoKHR){
         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
-        .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, .geometryCount = 1, .pGeometries = &sunlight.mesh,
+        .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, .geometryCount = masked_capacity ? 2 : 1,
+        .pGeometries = sunlight.mesh,
         .flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR};
     sunlight.tlas = sunlight.blas;
     sunlight.tlas.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
     sunlight.tlas.pGeometries = &sunlight.instances;
-    if (!ray_structure(p, &p->blas, &sunlight.blas, VK_SUN_MAX_TRIANGLES) || !ray_structure(p, &p->tlas, &sunlight.tlas, 1))
+    sunlight.tlas.geometryCount = 1;
+    const uint32_t limits[] = {VK_SUN_MAX_TRIANGLES, masked_capacity};
+    if (!ray_structure_sized(p, &p->blas, &sunlight.blas, limits) ||
+        !ray_structure(p, &p->tlas, &sunlight.tlas, vk_rt04_tracking ? 2 : 1))
         return 0;
     VkAccelerationStructureDeviceAddressInfoKHR handle = {
         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, .accelerationStructure = p->blas.handle};
@@ -768,30 +912,60 @@ int vk_sun_shadow_prepare(void) {
     VkAccelerationStructureInstanceKHR identity = {
         .transform = {.matrix = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}},
         .mask = 0xff, .accelerationStructureReference = address};
-    CHECK(vmaCopyMemoryToAllocation(c->vma, &identity, p->instances.allocation, p->instances.offset, sizeof identity));
+    RayBuffer instance_buffer = vk_rt04_tracking ? p->rays : p->instances;
+    CHECK(vmaCopyMemoryToAllocation(c->vma, &identity, instance_buffer.allocation, instance_buffer.offset, sizeof identity));
+    if (vk_rt04_tracking) {
+        sunlight.rigid_mesh = sunlight.mesh[0];
+        sunlight.rigid_mesh.geometry.triangles.vertexData.deviceAddress = sunlight.rigid_vertices.address;
+        sunlight.rigid_mesh.geometry.triangles.maxVertex = VK_SUN_MAX_RIGID_TRIANGLES * 3 - 1;
+        sunlight.rigid_build = sunlight.blas;
+        sunlight.rigid_build.geometryCount = 1;
+        sunlight.rigid_build.pGeometries = &sunlight.rigid_mesh;
+        if (!ray_structure(p, &sunlight.rigid, &sunlight.rigid_build, VK_SUN_MAX_RIGID_TRIANGLES)) return 0;
+        handle.accelerationStructure = sunlight.rigid.handle;
+        sunlight.rigid_address = p->address(c->device, &handle);
+        if (!sunlight.rigid_address) return 0;
+    }
     const VkDescriptorType caster_types[] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                                             VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+                                             VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
     const VkDescriptorType vis_types[] = {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER};
-    if (!sun_image(c, 0) || !sun_image(c, 1) || !sun_pipeline(&sunlight.casters, caster_types, 3, 24, sun_casters_spv, sizeof sun_casters_spv) ||
-        !sun_pipeline(&sunlight.visibility, vis_types, 7, sizeof(VkSunReceiverParams), sun_visibility_spv, sizeof sun_visibility_spv))
+        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+    if (!sun_image(c, 0) || !sun_image(c, 1) || (masked_capacity && !sun_image(c, 2)) ||
+        !sun_pipeline(&sunlight.casters, caster_types, 4, sizeof(SunCasterDispatch), sun_casters_spv, sizeof sun_casters_spv) ||
+        !sun_pipeline(&sunlight.visibility, vis_types, 10, sizeof(VkSunReceiverParams), sun_visibility_spv, sizeof sun_visibility_spv))
         return 0;
     scene_timestamps(p);
     return sunlight.ready = 1;
 }
 
 VkImageView vk_sun_shadow_record(VkExec *ex, const VkSunCaster *caster, uint32_t draws, uint32_t triangles,
+                                uint32_t opaque, const VkDescriptorImageInfo *opacity, const VkSunRigid *rigid,
                                 VkBuffer feedback, VkDeviceSize feedback_bytes, const float eye[4], const VkSunReceiverParams *params,
                                 const VkTexImage *device, const VkTexImage *linear, const VkTexImage *light) {
     RayProbe *p = &sunlight.scene;
     if (!sunlight.ready || !sunlight.mode_copied || sunlight.dispatched || !draws || draws > VK_SUN_MAX_DRAWS ||
-        !triangles || triangles > VK_SUN_MAX_TRIANGLES)
+        !opaque || triangles > VK_SUN_MAX_TRIANGLES || opaque > triangles ||
+        triangles - opaque > VK_SUN_MAX_CUTOUT_TRIANGLES ||
+        (triangles != opaque && (!opacity || sunlight.blas.geometryCount != 2)))
         return VK_NULL_HANDLE;
-    if (vmaCopyMemoryToAllocation(p->ctx->vma, caster, p->rays.allocation, 0, draws * sizeof *caster) != VK_SUCCESS)
+    uint32_t masked = triangles - opaque;
+    if (vmaCopyMemoryToAllocation(p->ctx->vma, caster, p->rays.allocation, p->rays.offset + SUN_CASTER_OFFSET,
+                                  draws * sizeof *caster) != VK_SUCCESS)
         return VK_NULL_HANDLE;
-    VkDescriptorImageInfo images[5];
+    unsigned action = 0;
+    if (rigid) {
+        action = rigid->generation == sunlight.rigid_generation ? 2 : 1;
+        VkAccelerationStructureInstanceKHR instance = {
+            .transform = rigid->transform, .instanceCustomIndex = rigid->generation & 0xffffff,
+            .accelerationStructureReference = sunlight.rigid_address};
+        if (vmaCopyMemoryToAllocation(p->ctx->vma, &instance, p->rays.allocation,
+                                      p->rays.offset + sizeof instance, sizeof instance) != VK_SUCCESS)
+            return VK_NULL_HANDLE;
+    }
+    VkDescriptorImageInfo images[6];
     const VkTexImage *inputs[] = {device, linear, light};
     for (unsigned i = 0; i < 3; i++) {
         const VkTexImage *t = inputs[i];
@@ -799,7 +973,8 @@ VkImageView vk_sun_shadow_record(VkExec *ex, const VkSunCaster *caster, uint32_t
         if (!view) return VK_NULL_HANDLE;
         images[i] = (VkDescriptorImageInfo){sunlight.sampler, view, VK_IMAGE_LAYOUT_GENERAL};
     }
-    for (unsigned i = 0; i < 2; i++)
+    unsigned targets = sunlight.view[2] ? 3 : 2;
+    for (unsigned i = 0; i < targets; i++)
         images[3 + i] = (VkDescriptorImageInfo){VK_NULL_HANDLE, sunlight.view[i], VK_IMAGE_LAYOUT_GENERAL};
 
     p->cb = ex->cb;
@@ -808,41 +983,68 @@ VkImageView vk_sun_shadow_record(VkExec *ex, const VkSunCaster *caster, uint32_t
         vkCmdResetQueryPool(p->cb, p->timestamps, 0, 3);
         vkCmdWriteTimestamp2(p->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, p->timestamps, 0);
     }
-    ray_barrier(p->cb, VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT | VK_PIPELINE_STAGE_2_HOST_BIT,
+    ray_barrier(p->cb, VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT | VK_PIPELINE_STAGE_2_HOST_BIT | COMPUTE,
         VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT | VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT |
-        VK_ACCESS_2_HOST_WRITE_BIT, COMPUTE, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
-    VkDescriptorBufferInfo buffers[] = {{feedback, 0, feedback_bytes}, {p->rays.handle, 0, draws * sizeof *caster},
-        {p->vertices.handle, p->vertices.offset, triangles * 48u}};
-    VkWriteDescriptorSet writes[7] = {0};
-    for (unsigned i = 0; i < 3; i++)
+        VK_ACCESS_2_HOST_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, COMPUTE,
+        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    VkDescriptorBufferInfo buffers[] = {{feedback, 0, feedback_bytes},
+        {p->rays.handle, p->rays.offset, SUN_CASTER_OFFSET + draws * sizeof *caster},
+        {p->vertices.handle, p->vertices.offset, triangles * 48u},
+        {sunlight.cutouts.handle, 0, (masked ? masked : 1) * 112u}};
+    VkWriteDescriptorSet writes[10] = {0};
+    for (unsigned i = 0; i < 4; i++)
         writes[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = i,
             .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffers[i]};
     vkCmdBindPipeline(p->cb, VK_PIPELINE_BIND_POINT_COMPUTE, sunlight.casters.pipe);
-    sunlight.push(p->cb, VK_PIPELINE_BIND_POINT_COMPUTE, sunlight.casters.layout, 0, 3, writes);
-    struct { float eye[4]; uint32_t draws, triangles; } scene = {.draws = draws, .triangles = triangles};
+    SunCasterDispatch scene = {.draws = draws, .triangles = triangles, .opaque = opaque,
+                               .rigid_draw = rigid ? rigid->draw : UINT32_MAX};
     memcpy(scene.eye, eye, sizeof scene.eye);
+    if (rigid) {
+        VkDescriptorBufferInfo vertices = buffers[2];
+        buffers[2] = (VkDescriptorBufferInfo){sunlight.rigid_vertices.handle, sunlight.rigid_vertices.offset,
+                                             VK_SUN_MAX_RIGID_TRIANGLES * 48u};
+        sunlight.push(p->cb, VK_PIPELINE_BIND_POINT_COMPUTE, sunlight.casters.layout, 0, 4, writes);
+        scene.track = action;
+        scene.transform = rigid->transform;
+        vkCmdPushConstants(p->cb, sunlight.casters.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof scene, &scene);
+        vkCmdDispatch(p->cb, 1, 1, 1);
+        ray_barrier(p->cb, COMPUTE, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, COMPUTE,
+                    VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        buffers[2] = vertices;
+        scene.track = 0;
+    }
+    sunlight.push(p->cb, VK_PIPELINE_BIND_POINT_COMPUTE, sunlight.casters.layout, 0, 4, writes);
     vkCmdPushConstants(p->cb, sunlight.casters.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof scene, &scene);
     vkCmdDispatch(p->cb, (triangles + 63) / 64, 1, 1);
     ray_barrier(p->cb, COMPUTE | VK_PIPELINE_STAGE_2_HOST_BIT,
         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_HOST_WRITE_BIT, BUILD, VK_ACCESS_2_SHADER_READ_BIT);
-    sunlight.mesh.geometry.triangles.maxVertex = triangles * 3 - 1;
-    ray_build(p, &sunlight.blas, triangles);
+    sunlight.mesh[0].geometry.triangles.maxVertex = opaque * 3 - 1;
+    sunlight.mesh[1].geometry.triangles.maxVertex = masked ? masked * 3 - 1 : 0;
+    sunlight.mesh[1].geometry.triangles.vertexData.deviceAddress = p->vertices.address + (masked ? opaque * 48u : 0);
+    const VkAccelerationStructureBuildRangeInfoKHR ranges[] = {{.primitiveCount = opaque}, {.primitiveCount = masked}};
+    const VkAccelerationStructureBuildRangeInfoKHR *range = ranges;
+    p->build(p->cb, 1, &sunlight.blas, &range);
+    if (action == 1) {
+        uint32_t rigid_triangles = caster[rigid->draw].range[1];
+        sunlight.rigid_mesh.geometry.triangles.maxVertex = rigid_triangles * 3 - 1;
+        ray_build(p, &sunlight.rigid_build, rigid_triangles);
+    }
     ray_barrier(p->cb, BUILD, AS_WRITE, BUILD, AS_READ);
-    ray_build(p, &sunlight.tlas, 1);
+    ray_build(p, &sunlight.tlas, rigid ? 2 : 1);
 
     if (p->timestamps) vkCmdWriteTimestamp2(p->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, p->timestamps, 1);
-    VkImageMemoryBarrier2 barriers[2];
-    for (unsigned i = 0; i < 2; i++)
+    VkImageMemoryBarrier2 barriers[3];
+    for (unsigned i = 0; i < targets; i++)
         barriers[i] = (VkImageMemoryBarrier2){.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
         .dstStageMask = COMPUTE, .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .image = sunlight.image[i], .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    VkDependencyInfo ready = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 2,
+    VkDependencyInfo ready = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = targets,
                               .pImageMemoryBarriers = barriers};
     vkCmdPipelineBarrier2(p->cb, &ready);
     ray_barrier(p->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, COMPUTE,
-                AS_READ | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                AS_READ | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
     VkWriteDescriptorSetAccelerationStructureKHR as = {
         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
         .accelerationStructureCount = 1, .pAccelerationStructures = &p->tlas.handle};
@@ -855,16 +1057,30 @@ VkImageView vk_sun_shadow_record(VkExec *ex, const VkSunCaster *caster, uint32_t
     VkDescriptorBufferInfo mode = {sunlight.mode.handle, 0, 4 * 16};
     writes[6] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 6,
         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &mode};
+    writes[7] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 7,
+        .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .pImageInfo = opacity ? opacity : &images[2]};
+    writes[8] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 8,
+        .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffers[3]};
+    writes[9] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 9,
+        .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &images[targets + 2]};
     vkCmdBindPipeline(p->cb, VK_PIPELINE_BIND_POINT_COMPUTE, sunlight.visibility.pipe);
-    sunlight.push(p->cb, VK_PIPELINE_BIND_POINT_COMPUTE, sunlight.visibility.layout, 0, 7, writes);
+    sunlight.push(p->cb, VK_PIPELINE_BIND_POINT_COMPUTE, sunlight.visibility.layout, 0, 10, writes);
     vkCmdPushConstants(p->cb, sunlight.visibility.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof *params, params);
     vkCmdDispatch(p->cb, SUN_WIDTH / 8, SUN_HEIGHT / 8, 1);
     if (p->timestamps) vkCmdWriteTimestamp2(p->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, p->timestamps, 2);
     ray_barrier(p->cb, COMPUTE, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
-    ex->recorded += 15;
+    unsigned probe_triangles = (params->debug & VK_SUN_DEBUG_MOTION) ? triangles : 0;
+    if (rigid || probe_triangles)
+        ray_barrier(p->cb, COMPUTE, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+    ex->recorded += 15 + (rigid ? 5 + (action == 1) : 0);
     vk_exec_draw_new_cb(ex);
     sunlight.dispatched = 1;
+    sunlight.probe_triangles = probe_triangles;
+    sunlight.rigid_action = action;
+    sunlight.rigid_generation = rigid ? rigid->generation : 0;
     rt_log("rt03: frame %llu, %u caster draws, %u triangle capacity, %llu scene buffer bytes",
            (unsigned long long)(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1), draws, triangles,
            (unsigned long long)p->bytes_used);
@@ -875,13 +1091,17 @@ VkImage vk_sun_shadow_image(int status) {
     return sunlight.dispatched ? sunlight.image[status != 0] : VK_NULL_HANDLE;
 }
 
+VkImage vk_sun_cutout_image(void) {
+    return sunlight.dispatched ? sunlight.image[2] : VK_NULL_HANDLE;
+}
+
 VkImageView vk_sun_shadow_status(void) {
     return sunlight.dispatched ? sunlight.view[1] : VK_NULL_HANDLE;
 }
 
-void vk_sun_shadow_release(void) {
+int vk_sun_shadow_reset(void) {
     RayProbe *p = &sunlight.scene;
-    if (!p->ctx) return;
+    if (!p->ctx) return 0;
     VkDevice d = p->ctx->device;
     uint64_t tick[3];
     if (sunlight.dispatched && p->timestamps &&
@@ -890,7 +1110,28 @@ void vk_sun_shadow_release(void) {
         rt_log("rt03: GPU geometry decode and build %.3f ms, sun trace %.3f ms",
                ((tick[1] - tick[0]) & p->timestamp_mask) * to_ms, ((tick[2] - tick[1]) & p->timestamp_mask) * to_ms);
     }
-    for (unsigned i = 0; i < 2; i++) {
+    int current = 0;
+    if (sunlight.rigid_action) {
+        VkAccelerationStructureInstanceKHR rigid;
+        current = vmaCopyAllocationToMemory(p->ctx->vma, p->rays.allocation,
+            p->rays.offset + sizeof rigid, &rigid, sizeof rigid) == VK_SUCCESS && rigid.mask == 0xff;
+        rt_log("rt04: rigid instance generation %u %s, current transform (%.4f, %.4f, %.4f)",
+               sunlight.rigid_generation, !current ? "rejected, using current cascade" :
+               sunlight.rigid_action == 1 ? "built" : "reused",
+               current ? rigid.transform.matrix[0][3] : 0, current ? rigid.transform.matrix[1][3] : 0,
+               current ? rigid.transform.matrix[2][3] : 0);
+    }
+    if (!current) sunlight.rigid_generation = 0;
+    sunlight.rigid_action = sunlight.mode_copied = sunlight.filter_copied = sunlight.dispatched = 0;
+    return current;
+}
+
+void vk_sun_shadow_release(void) {
+    RayProbe *p = &sunlight.scene;
+    if (!p->ctx) return;
+    VkDevice d = p->ctx->device;
+    vk_sun_shadow_reset();
+    for (unsigned i = 0; i < 3; i++) {
         vkDestroyImageView(d, sunlight.view[i], NULL);
         if (sunlight.image[i]) vmaDestroyImage(p->ctx->vma, sunlight.image[i], sunlight.image_alloc[i]);
     }
@@ -902,6 +1143,11 @@ void vk_sun_shadow_release(void) {
         vkDestroyDescriptorSetLayout(d, pipes[i]->set, NULL);
     }
     if (sunlight.mode.handle) vmaDestroyBuffer(p->ctx->vma, sunlight.mode.handle, sunlight.mode.allocation);
+    if (sunlight.cutouts.handle) vmaDestroyBuffer(p->ctx->vma, sunlight.cutouts.handle, sunlight.cutouts.allocation);
+    if (sunlight.rigid.handle) p->destroy(d, sunlight.rigid.handle, NULL);
+    const RayBuffer rigid_buffers[] = {sunlight.rigid_vertices, sunlight.rigid.storage, sunlight.rigid.scratch};
+    for (unsigned i = 0; i < sizeof rigid_buffers / sizeof *rigid_buffers; i++)
+        if (rigid_buffers[i].handle) vmaDestroyBuffer(p->ctx->vma, rigid_buffers[i].handle, rigid_buffers[i].allocation);
     ray_release(p);
     memset(&sunlight, 0, sizeof sunlight);
 }

@@ -50,7 +50,7 @@ class SceneTest(unittest.TestCase):
         self.assertTrue(clang, 'Run with UCRT64 Clang on PATH')
         replay = (ROOT / 'runtime' / 'vk_exec_draw.c').read_text()
         start = replay.index('static VkDeviceSize capture_vertex_range(')
-        end = replay.index('static void op_draw_idx(', start)
+        end = replay.index('static VkSceneVertexInput capture_joint_input(', start)
         declarations = """
 #include <assert.h>
 #include <stdint.h>
@@ -98,7 +98,7 @@ int main(void) {
         self.assertTrue(clang, 'Run with UCRT64 Clang on PATH')
         capture = (ROOT / 'runtime' / 'vk_scene_capture.c').read_text()
         start = capture.index('static int capture_position_valid(')
-        end = capture.index('int vk_scene_capture_begin(', start)
+        end = capture.index('\n}\n', start) + 3
         declarations = """
 #include <assert.h>
 #include <stddef.h>
@@ -262,21 +262,40 @@ int main(void) {
         dump = (ROOT / 'runtime' / 'vk_dump.c').read_text()
         start = dump.index('static int active(void)')
         end = dump.index('typedef struct { char *s;', start)
-        present = dump.index('void vk_dump_present(')
+        times = dump.index('static unsigned capture_times(')
+        init = dump.index('void vk_dump_init(', times)
+        present = dump.index('static void rt03_timing_complete(')
         declarations = """
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#define typeof __typeof__
 static uint64_t dump_frame = 12, log_from;
-static int64_t geometry_world_us = 6000000;
+static int64_t geometry_world_us = 6000000, rt04_times[8];
+static unsigned rt04_step, rt04_steps;
+static uint64_t rt04_previous_fence, issued, done;
+static int vk_rt04_tracking, resets;
+static struct {int valid;} rt03_frame, rt03_light;
 static int geometry_started, finished, seq, vk_dump_armed, supported, allocations, drains;
 static int rec_lock, img_lock;
+static int rt03_capture, rt03_shadows, vk_rt03_ready, vk_rt03_timing, vk_rt03_warm;
 static int64_t png_bytes;
 static const char dir[] = "build/rt02";
 static FILE *images_f, *bufs_f, *passes_f;
 static struct { uint64_t frames; } gfx_counters = {11};
 static int vk_scene_capture_supported(void) { return supported; }
-static int vk_scene_capture_allocate(void) { allocations++; return 1; }
+static int vk_scene_capture_allocate(int storage) { (void)storage; allocations++; return 1; }
+static int vk_sun_shadow_mode_prepare(void) { return 1; }
+static int vk_sun_shadow_prepare(void) { return 1; }
+static void vk_sun_shadow_release(void) {}
+static void vk_sun_shadow_save_mode(const char *out) { (void)out; }
+static uint64_t vk_sync_issued(void) { return issued; }
+static uint64_t vk_sync_fence_done(void) { return done; }
+static void vk_scene_capture_reset(void) { resets++; }
+static void vk_completion_add(uint64_t fence, void (*complete)(void *), void *arg) {
+    (void)fence; complete(arg);
+}
 static void rt_log(const char *message, ...) { (void)message; }
 static int64_t frame_step_world_us(void) { return geometry_world_us; }
 static void plat_mutex_lock(int *lock) { (void)lock; }
@@ -292,7 +311,7 @@ int main(void) {
     vk_dump_geometry_prepare();
     assert(allocations == 0 && !active() && !vk_dump_geometry_active());
     vk_dump_present(12);
-    assert(drains == 0 && finished && !vk_dump_armed);
+    assert(drains == 0 && finished && !vk_dump_armed && !vk_rt03_ready && !vk_rt03_warm);
 
     finished = 0;
     geometry_started = 0;
@@ -309,6 +328,23 @@ int main(void) {
     vk_dump_geometry_prepare();
     vk_dump_geometry_prepare();
     assert(allocations == 1 && active() && vk_dump_geometry_active());
+
+    assert(capture_times("1000,1000", rt04_times, 8) == 0);
+    assert(capture_times("1000,2000", rt04_times, 1) == 0);
+    assert(capture_times("1000,", rt04_times, 8) == 0);
+    rt04_steps = capture_times("6000,7000", rt04_times, 8);
+    assert(rt04_steps == 2);
+    vk_rt03_timing = vk_rt04_tracking = 1;
+    issued = 42;
+    done = 41;
+    vk_dump_present(12);
+    assert(!finished && !geometry_started && !vk_dump_armed && dump_frame == UINT64_MAX && drains == 1);
+    assert(rt04_previous_fence == 42 && geometry_world_us == 7000000);
+    vk_dump_present(13);
+    assert(!vk_dump_armed && resets == 0);
+    done = 42;
+    vk_dump_present(13);
+    assert(vk_dump_armed && dump_frame == 14 && resets == 1 && drains == 1);
     return 0;
 }
 """
@@ -317,7 +353,7 @@ int main(void) {
         with tempfile.TemporaryDirectory(dir=under) as directory:
             source = Path(directory) / 'settings.c'
             binary = Path(directory) / 'settings.exe'
-            source.write_text(declarations + dump[start:end] + dump[present:] + checks)
+            source.write_text(declarations + dump[start:end] + dump[times:init] + dump[present:] + checks)
             subprocess.run([clang, '-std=c11', '-Wall', '-Wextra', '-Werror', str(source), '-o', str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
 
@@ -409,7 +445,9 @@ int main(void) {
         with tempfile.TemporaryDirectory(dir=under) as d:
             work = Path(d)
             source = work / 'fixture.vert'
-            source.write_text('#version 450\nlayout(location=0) in vec3 p;\nvoid main(){gl_Position=vec4(p,1.0);}\n')
+            source.write_text('#version 450\nlayout(location=0) in vec3 p;\n'
+                              'layout(location=0) out vec4 uv;\n'
+                              'void main(){gl_Position=vec4(p,1.0); uv=vec4(p.xy,0,1);}\n')
             original = work / 'fixture.spv'
             subprocess.run([glslc, '--target-env=vulkan1.1', str(source), '-o', str(original)], check=True)
             dll = work / 'patcher.dll'
@@ -420,8 +458,10 @@ int main(void) {
 import ctypes as c
 import pathlib as p
 import sys
-lib, spirv, output = map(p.Path, sys.argv[1:])
-func = c.CDLL(str(lib)).vk_scene_xfb_spirv
+lib, spirv, output = map(p.Path, sys.argv[1:4])
+with_uv = sys.argv[4] == 'uv'
+module = c.CDLL(str(lib))
+func = module.vk_scene_xfb_spirv_uv if with_uv else module.vk_scene_xfb_spirv
 func.argtypes = [c.POINTER(c.c_uint32), c.c_size_t, c.POINTER(c.c_size_t)]
 func.restype = c.POINTER(c.c_uint32)
 def patch(raw):
@@ -430,16 +470,17 @@ def patch(raw):
     return func(words, len(words), c.byref(length)), length.value
 raw = spirv.read_bytes()
 words, length = patch(raw)
-assert words and length == len(raw) // 4 + 18
+assert words and length == len(raw) // 4 + (30 if with_uv else 18)
 out = c.string_at(words, 4 * length)
 output.write_bytes(out)
 for invalid in (raw[:24], out, bytes(len(raw))):
     words, length = patch(invalid)
     assert not words and not length
 """
-            patched = work / 'capture.spv'
-            subprocess.run([sys.executable, '-c', wrapper, str(dll), str(original), str(patched)], check=True)
-            subprocess.run([validator, '--target-env', 'vulkan1.3', str(patched)], check=True)
+            for mode in ('position', 'uv'):
+                patched = work / f'capture-{mode}.spv'
+                subprocess.run([sys.executable, '-c', wrapper, str(dll), str(original), str(patched), mode], check=True)
+                subprocess.run([validator, '--target-env', 'vulkan1.3', str(patched)], check=True)
 
 
 if __name__ == '__main__':
