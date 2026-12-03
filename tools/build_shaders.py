@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BIN = Path(r'C:\msys64\ucrt64\bin')   # Windows; elsewhere glslc and spirv-val come from PATH
 WIN = os.name == 'nt'
 TARGET = 'vulkan1.1'
-TARGETS = {'ray_query.comp': 'vulkan1.2'}   # SPIR-V 1.4 or newer for VK_KHR_ray_query
+TARGETS = {'ray_query.comp': 'vulkan1.2', 'ray_scene.comp': 'vulkan1.2'}   # SPIR-V 1.4 or newer for VK_KHR_ray_query
 STAGES = {'.comp': 'compute', '.vert': 'vertex', '.frag': 'fragment'}
 
 

@@ -45,6 +45,8 @@
 
 int vk_dump_armed;
 static uint64_t dump_frame, log_from;   // log_from: TOTK_DUMP_LOG, first frame logged to passes.txt without images
+static int64_t geometry_world_us;
+static int geometry_started;   // 1: capture buffer ready, -1: capture declined
 static char dir[400];
 static FILE *passes_f, *images_f;
 static int seq, finished, copied;      // copied: passes and dispatches of the dump frame whose images were copied
@@ -184,6 +186,7 @@ typedef struct {
     const Fmt *f;
     uint32_t w, h, d;   // d: 3D slices, laid side by side in the PNG
     char name[160];
+    int raw;
 } Job;
 
 // Distinct raw texel values among rows [y0, y1) of every slice.
@@ -274,6 +277,15 @@ static void job_done(void *arg) {
     Job *j = arg;
     VmaAllocator vma = vk_ctx()->vma;
     vmaInvalidateAllocation(vma, j->alloc, 0, VK_WHOLE_SIZE);
+    if (j->raw) {
+        char path[600];
+        snprintf(path, sizeof path, "%s/%s.raw", dir, j->name);
+        FILE *f = fopen(path, "wb");
+        if (f) {
+            fwrite(j->map, 1, j->bytes, f);
+            fclose(f);
+        }
+    }
     write_images(j);
     vmaDestroyBuffer(vma, j->buf, j->alloc);
     plat_add64(&inflight, -(int64_t)j->bytes);
@@ -310,6 +322,9 @@ static const char *copy_region(VkExec *ex, VkImage image, VkFormat vf, VkImageAs
         return "host buffer allocation failed";
     }
     j->map = info.pMappedData, j->bytes = bytes, j->f = f, j->w = w, j->h = h, j->d = d;
+    // A completion job can outlive the replay frame that queued it.
+    j->raw = vk_dump_geometry_active() && (f->vk == VK_FORMAT_D32_SFLOAT || f->vk == VK_FORMAT_R32_SFLOAT) &&
+             w == 1600 && h == 896 && d == 1;
     snprintf(j->name, sizeof j->name, "%s", name);
     VkMemoryBarrier2 pre = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                             .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -444,9 +459,25 @@ static void buf_snap(VkExec *ex, int pass) {
 
 static int active(void) {
     uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
-    return !finished && (f == dump_frame || (log_from && f >= log_from && f < dump_frame));
+    return !finished && geometry_started >= 0 && (f == dump_frame || (log_from && f >= log_from && f < dump_frame));
 }
 static uint64_t frame_now(void) { return __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1; }
+
+void vk_dump_geometry_prepare(void) {
+    if (geometry_started || !geometry_world_us || frame_now() != dump_frame) return;
+    // Frame generation can be enabled after arming the capture.
+    if (!vk_scene_capture_supported()) {
+        geometry_started = -1;
+        rt_log("rt02 capture: replay settings changed before the capture frame");
+        return;
+    }
+    geometry_started = vk_scene_capture_allocate() ? 1 : -1;
+    if (geometry_started < 0) rt_log("rt02 capture: buffer allocation failed");
+}
+
+int vk_dump_geometry_active(void) {
+    return geometry_started == 1 && !finished && frame_now() == dump_frame;
+}
 
 typedef struct { char *s; size_t n, cap; } Str;
 
@@ -737,7 +768,8 @@ void vk_dump_pass_end(VkExec *ex) {
     if (!active()) goto out;
     int n = seq++;
     uint64_t sig = targets_sig(ex);
-    pass_decide(skip_runs && sig == last_targets);
+    int geometry = vk_dump_geometry_active() && vk_scene_capture_pass_end(ex, (unsigned)n);
+    pass_decide(!geometry && skip_runs && sig == last_targets);
     last_targets = sig;
     // The pass has ended, but its feedback attachments still need GENERAL for the image copies.
     if (!pass_skip && ex->nfbl) vk_exec_barrier(ex);
@@ -865,8 +897,20 @@ out:
 static void make_dirs(char *path) { plat_file_mkdir_p(path); }
 
 void vk_dump_init(void) {
+    const char *d = cfg_get("TOTK_DUMP_DIR");
+    const char *geometry = cfg_get("TOTK_DUMP_RT02");
+    if (geometry && *geometry) {
+        char *end;
+        unsigned long long ms = strtoull(geometry, &end, 10);
+        if (*end || !ms || ms > 3600000) rt_log("rt02 capture: specify 1 to 3600000 world milliseconds");
+        else if (!vk_scene_capture_supported()) rt_log("rt02 capture: unsupported game, device or replay settings");
+        else if (!vk_scene_output_path(d, dir, sizeof dir, 1))
+            rt_log("rt02 capture: cannot create a fresh output directory under the executable's build directory");
+        else geometry_world_us = (int64_t)ms * 1000;
+    }
     const char *e = cfg_get("TOTK_DUMP");
-    if (!e || !*e || !(dump_frame = strtoull(e, NULL, 10))) return;
+    dump_frame = geometry_world_us ? UINT64_MAX : e && *e ? strtoull(e, NULL, 10) : 0;
+    if (!dump_frame) return;
     const char *lf = cfg_get("TOTK_DUMP_LOG");
     if (lf && *lf) log_from = strtoull(lf, NULL, 10);
     const char *sr = cfg_get("TOTK_DUMP_SKIP_RUNS");
@@ -882,9 +926,10 @@ void vk_dump_init(void) {
         w[0] = (uint32_t)strtoul(q, &q, 10);
         w[1] = *q == 'x' ? (uint32_t)strtoul(q + 1, &q, 10) : 0;
     }
-    const char *d = cfg_get("TOTK_DUMP_DIR");
-    snprintf(dir, sizeof dir, "%s", d && *d ? d : "dump");
-    make_dirs(dir);
+    if (!geometry_world_us) {
+        snprintf(dir, sizeof dir, "%s", d && *d ? d : "dump");
+        make_dirs(dir);
+    }
     char path[600];
     snprintf(path, sizeof path, "%s/passes.txt", dir);
     passes_f = fopen(path, "w");
@@ -905,15 +950,20 @@ void vk_dump_init(void) {
         if (bd_size && !(bufs_f = fopen(path, "w"))) bd_size = 0;
     }
     vk_dump_armed = 1;
-    rt_log("vk_dump: frame %llu goes to %s", (unsigned long long)dump_frame, dir);
+    if (geometry_world_us) rt_log("rt02 capture: requested at %lld world ms in %s", (long long)(geometry_world_us / 1000), dir);
+    else rt_log("vk_dump: frame %llu goes to %s", (unsigned long long)dump_frame, dir);
 }
 
 void vk_dump_present(uint64_t frame) {
+    if (geometry_world_us && dump_frame == UINT64_MAX && frame_step_world_us() >= geometry_world_us)
+        dump_frame = frame + 1;
     if (frame != dump_frame) return;
     plat_mutex_lock(&rec_lock);
     finished = 1;
     plat_mutex_unlock(&rec_lock);
-    vk_sync_finish();   // the frame's copies are converted and written
+    // A declined capture has no copies unless earlier frames were requested with TOTK_DUMP_LOG.
+    if (geometry_started >= 0 || log_from) vk_sync_finish();
+    if (geometry_started == 1) vk_scene_capture_finish(dir);
     plat_mutex_lock(&img_lock);
     fclose(images_f);
     images_f = NULL;
@@ -921,6 +971,10 @@ void vk_dump_present(uint64_t frame) {
     plat_mutex_unlock(&img_lock);
     fclose(passes_f);
     passes_f = NULL;
+    if (geometry_started < 0) {
+        vk_dump_armed = 0;
+        return;
+    }
     rt_log("vk_dump: frame %llu: %d passes and dispatches, about %llu MB of PNGs in %s", (unsigned long long)frame, seq,
            (unsigned long long)(png_bytes >> 20), dir);
 }

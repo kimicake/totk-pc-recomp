@@ -1887,6 +1887,7 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
     ex->split_draws = ex->part_start = 0;
     ex->part_t0 = kern_now_ns();
     x_cur = ex;
+    if (n && vk_dump_armed) vk_dump_geometry_prepare();
     for (int i = 0; i < n; i++)
         if (!handles[i]) rt_fatal("vk: command handle %d of a submission is null", i);
     OpCounts cnt = {0};

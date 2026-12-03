@@ -3742,6 +3742,8 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
         vk_exec_pass_begin(ex);
         ex->fr.barrier_undone++;
     }
+    const GfxShader *raster_vs = vs;
+    if (vk_dump_armed && vk_dump_geometry_active()) vs = vk_scene_capture_shader(ex, vs, fs);
     uint32_t fbl = feedback_prepare(ex, fs);
     uint8_t fb = (uint8_t)((fbl & 0xff ? 1 : 0) | (fbl & 0x100 ? 2 : 0)), dmw = (uint8_t)(nvn_depth_minus_w() != 0);
     // TOTK_BIND_INC: the pipeline memo's state is this draw's when pipe was not written since the memo's state was built
@@ -3817,7 +3819,12 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
         D->PM.gen = pgen;   // s equals PM.s: built from pipe as it is now
     } else {
         w0 = t0 ? t0 : wait_ms ? kern_now_ns() : 0;   // the clock is read only for draws that may wait
-        p = vk_pipeline_graphics_async(&s, &info, &pending, wait_ms);
+        if (vs != raster_vs) {
+            // The diagnostic needs this exact draw. Build its private pipeline in the capture frame.
+            p = vk_pipeline_graphics(&s, &info), pending = 0;
+        } else {
+            p = vk_pipeline_graphics_async(&s, &info, &pending, wait_ms);
+        }
         if (t0) {
             uint64_t spent = kern_now_ns() - t0;
             D->wait_left_ns = spent < D->wait_left_ns ? D->wait_left_ns - spent : 0;
@@ -3832,6 +3839,14 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
         D->PM.valid = !pending && p && info, D->B.st_pm = 0;
         if (D->PM.valid) MX_CPY(&D->PM.s, &s, sizeof s), D->PM.info = info, D->PM.gen = pgen;
         if (D->PM.valid && pc) MX_CPY(&pc->s, &s, sizeof s), pc->info = info;
+    }
+    if ((!p || !info) && vs != raster_vs) {
+        // A failed diagnostic pipeline still presents the original draw.
+        if (sp != &s) s = *sp;
+        s.vs = vs = raster_vs;
+        sp = &s;
+        p = vk_pipeline_graphics(sp, &info);
+        pending = pg_hit = pg_take = D->PM.valid = D->B.st_pm = 0;
     }
     uint64_t waited = w0 ? kern_now_ns() - w0 : 0;
     static int wait_logs;
@@ -4702,6 +4717,7 @@ static void op_draw(VkExec *ex, const p_draw *d) {
     VkExecDraw *D = ex->draw;
     D->c0_binst = (uint32_t)d->base_instance;
     if (d->count <= 0 || !prepare_draw(ex, d->prim, d->count, 0)) return;
+    if (vk_dump_armed && vk_dump_geometry_active()) vk_scene_capture_skip(ex, VK_SCENE_NON_INDEXED);
     ex->fr.draws++;
     uint32_t inst = d->instances > 0 ? (uint32_t)d->instances : 1, first = (uint32_t)d->first, n = (uint32_t)d->count;
     if (d->prim == NVN_DRAW_PRIMITIVE_QUADS && n >= 4) {   // quads become two triangles each
@@ -4748,19 +4764,65 @@ static int restart_for(const VkExec *ex, int prim, int itype) {
     return 0;
 }
 
+// Keep only the uniform bytes from the snapshot actually bound for this draw. An overlay or live binding
+// can contain different bytes at replay completion and is ineligible for this diagnostic.
+static const uint8_t *capture_uniform(VkExec *ex, int slot, uint64_t bytes) {
+    const VkPipeInfo *info = ex->draw->PM.info;
+    if (!info || !ex->draw->PM.valid) return NULL;
+    const VkDescSlot *descs = bind_inc_mode() ? ex->draw->BI.d : ex->draw->d;
+    uint32_t index = 0;
+    for (uint32_t i = 0; i < info->n_bindings; ++i) {
+        const VkPipeBinding *binding = &info->bindings[i];
+        uint32_t count = binding->count ? binding->count : 1;
+        if (binding->stage == GFX_STAGE_VS && binding->kind == GFX_RES_UBO && binding->res &&
+            slot >= binding->res->slot && slot - binding->res->slot < (int)count) {
+            const VkDescriptorBufferInfo got = descs[index + slot - binding->res->slot].buffer;
+            uint64_t address = ex->ubo[NVN_STAGE_VS][slot - 3].addr;
+            VkDescriptorBufferInfo snapshot;
+            if (got.range >= bytes && vk_usnap_find(address, bytes, UINT32_MAX, LIM.ubo_align, &snapshot) &&
+                got.buffer == snapshot.buffer && got.offset == snapshot.offset)
+                return vk_usnap_bytes(address, bytes);
+            return NULL;
+        }
+        index += count;
+    }
+    return NULL;
+}
+
+// The raster draw can bind the zero buffer for an unbacked guest stream.
+static VkDeviceSize capture_vertex_range(const VkExecDraw *draw) {
+    va_st position;
+    memcpy(&position, &draw->B.st.vattr[0], sizeof position);
+    unsigned stream = position.stream;
+    if (stream >= 16 || !(draw->B.vmask & (1u << stream)) ||
+        !draw->B.vb[stream] || draw->B.vb[stream] == Z.zbuf)
+        return 0;
+    return draw->B.vsz[stream];
+}
+
 static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
     VkExecDraw *D = ex->draw;
     D->c0_binst = (uint32_t)d->base_instance;
     static const uint32_t isize[3] = {1, 2, 4};
-    if (d->itype < 0 || d->itype > 2) return warn_once(W_INDEX, "index type %d is unknown: draw skipped", d->itype);
+    int geometry = vk_dump_armed && vk_dump_geometry_active();
+    if (d->itype < 0 || d->itype > 2) {
+        if (geometry) vk_scene_capture_skip(ex, VK_SCENE_RANGE);
+        return warn_once(W_INDEX, "index type %d is unknown: draw skipped", d->itype);
+    }
     int restart = restart_for(ex, d->prim, d->itype);
     if (d->count <= 0 || !prepare_draw(ex, d->prim, d->count, restart)) return;
     ex->fr.draws++;
     uint64_t bytes = (uint64_t)d->count * isize[d->itype];
     VkMemSpan sp;
-    if (!vk_mem_resolve(d->ibuf, bytes, &sp)) return warn_once(W_INDEX, "index buffer %#llx is not backed: draws with it are skipped", (unsigned long long)d->ibuf);
+    if (!vk_mem_resolve(d->ibuf, bytes, &sp)) {
+        if (geometry) vk_scene_capture_skip(ex, VK_SCENE_RANGE);
+        return warn_once(W_INDEX, "index buffer %#llx is not backed: draws with it are skipped", (unsigned long long)d->ibuf);
+    }
     if (d->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE) {   // no uint8 index type here: widen (host-readable backing only)
-        if (sp.alloc) return warn_once(W_INDEX, "byte indices in device-local memory: draw skipped");
+        if (sp.alloc) {
+            if (geometry) vk_scene_capture_skip(ex, VK_SCENE_RANGE);
+            return warn_once(W_INDEX, "byte indices in device-local memory: draw skipped");
+        }
         vk_mem_count(sp.cls, VK_MUSE_CPU_READ, bytes);
         vk_mem_count(VK_MCLS_SCRATCH, VK_MUSE_IB, 2 * bytes);
         uint16_t *ix = malloc(sizeof *ix * (size_t)d->count);
@@ -4772,6 +4834,7 @@ static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
         bind_index(ex, ix, sizeof *ix * (size_t)d->count, VK_INDEX_TYPE_UINT16);
         free(ix);
     } else if (sp.offset % isize[d->itype]) {
+        if (geometry) vk_scene_capture_skip(ex, VK_SCENE_RANGE);
         return warn_once(W_INDEX, "index buffer %#llx is not aligned to its index size: draw skipped", (unsigned long long)d->ibuf);
     } else {
         VK_MEM_USE(sp);
@@ -4781,9 +4844,13 @@ static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
         vk_mem_count(sp.cls, VK_MUSE_IB, bytes);
         VK_MEM_BOUND(sp);
     }
+    int family = geometry ? vk_scene_capture_family(ex, D->B.st.vs) : 0;
+    int captured = family && vk_scene_capture_begin(ex, &D->B.st, d, family, capture_vertex_range(D),
+                                                    draw_viewport(ex), capture_uniform(ex, 4, 224), capture_uniform(ex, 7, 64));
     vkCmdDrawIndexed(ex->cb, (uint32_t)d->count, d->instances > 0 ? (uint32_t)d->instances : 1, 0, d->base_vertex,
                      (uint32_t)d->base_instance);
     ex->recorded++;
+    if (captured) vk_scene_capture_end(ex);
     if (d->itype != NVN_INDEX_TYPE_UNSIGNED_BYTE) mvobj_draw(ex, d, sp.buffer, sp.offset);
 }
 
@@ -4807,6 +4874,7 @@ static void op_draw_idx_ind(VkExec *ex, const p_draw_idx_ind *d) {
     VK_AHEAD_READ(ip, d->ind, sizeof(VkDrawIndexedIndirectCommand), VK_MUSE_IND);
     VK_AHEAD_READ(ib, d->ibuf, ib.avail < 0x10000 ? ib.avail : 0x10000, VK_MUSE_IB);   // the count is the GPU's: 64 KiB
     vkCmdBindIndexBuffer(ex->cb, ib.buffer, ib.offset, d->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+    if (vk_dump_armed && vk_dump_geometry_active()) vk_scene_capture_skip(ex, VK_SCENE_INDIRECT);
     vkCmdDrawIndexedIndirect(ex->cb, ip.buffer, ip.offset, 1, sizeof(VkDrawIndexedIndirectCommand));
     ex->recorded += 2;
     vk_mem_count(ip.cls, VK_MUSE_IND, sizeof(VkDrawIndexedIndirectCommand));

@@ -519,6 +519,7 @@ static int create_device(void) {
         di.enabledExtensionCount = raster_ext_count;
         r = vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.device);
     }
+    g_vk.has_transform_feedback = g_vk.has_transform_feedback && c->xfb.transformFeedback;
     free(c);
     if (ray_off) rt_log("vk: ray queries off: %s", ray_off);
     else rt_log("vk: ray queries enabled (scratch alignment %u)", g_vk.ray_scratch_alignment);

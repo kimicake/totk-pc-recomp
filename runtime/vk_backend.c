@@ -860,6 +860,7 @@ void vk_backend_shutdown(void) {
     gfx_exit_log();
     vk_present_drain();
     vk_sync_shutdown();
+    vk_scene_capture_finish(NULL);
     vk_mem_shutdown();
     vk_shutdown();
 }

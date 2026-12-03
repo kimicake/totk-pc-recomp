@@ -687,3 +687,5 @@
 # names each dirty target that stays on the GPU ("fence write-back skipped-drawn-every-frame") and each one over 65536
 # bytes that went back ("over-default"). Raising it costs a copy per such target and wait.
 # wb_fence_limit = 65536
+
+# RT02 developer capture is enabled through TOTK_DUMP_RT02 in the environment. See docs/settings.md.

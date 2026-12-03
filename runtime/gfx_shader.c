@@ -615,6 +615,11 @@ const GfxShader *gfx_shader_own(const uint32_t *spirv, uint64_t words, const cha
     return s;
 }
 
+const GfxShader *gfx_shader_capture_variant(const GfxShader *source, const uint32_t *spirv, size_t words) {
+    GfxShader *variant = (GfxShader *)gfx_shader_own(spirv, words, source->reflection);
+    return variant ? mem_insert(variant) : NULL;
+}
+
 // The pack, then the loose files (a newer translation of a key the pack holds a bad copy of); NULL when neither has a
 // valid pair (the caller translates again and writes loose files).
 static GfxShader *disk_load(const uint8_t key[32], const uint8_t *iid) {

@@ -294,6 +294,21 @@ void vk_exec_frame_log(const tex_t *presented, uint64_t frame);
 extern int vk_dump_armed;
 void vk_dump_init(void);                 // reads the environment; vk_exec_record's first call
 void vk_dump_pass_end(VkExec *ex);       // after vkCmdEndRendering
+void vk_dump_geometry_prepare(void);
+int vk_dump_geometry_active(void);
+uint32_t *vk_scene_xfb_spirv(const uint32_t *words, size_t count, size_t *patched_count);
+int vk_scene_capture_supported(void);
+int vk_scene_capture_allocate(void);
+const GfxShader *vk_scene_capture_shader(const VkExec *ex, const GfxShader *vs, const GfxShader *fs);
+int vk_scene_capture_family(const VkExec *ex, const GfxShader *shader);
+typedef enum { VK_SCENE_RANGE, VK_SCENE_INDIRECT, VK_SCENE_NON_INDEXED } VkSceneReject;
+void vk_scene_capture_skip(const VkExec *ex, VkSceneReject reason);
+int vk_scene_capture_begin(VkExec *ex, const VkPipeState *state, const p_draw_idx *draw, int family,
+                           VkDeviceSize vertex_bytes, VkViewport viewport,
+                           const uint8_t *camera, const uint8_t *object);
+void vk_scene_capture_end(VkExec *ex);
+int vk_scene_capture_pass_end(VkExec *ex, unsigned pass);
+void vk_scene_capture_finish(const char *directory);
 void vk_dump_draw(VkExec *ex, const VkPipeState *s, VkPipeline p, const VkPipeInfo *info);   // after a draw's binds
 void vk_dump_dispatch(VkExec *ex, const GfxShader *cs, VkPipeline p, const VkPipeInfo *info, const p_dispatch *d);
 void vk_dump_copy(VkExec *ex, uint32_t op, const void *payload);   // before a copy or texture clear is replayed

@@ -72,6 +72,8 @@ Many rows below are developer tools that only act together with another setting 
 | `shots_dir` (default `.`) | Folder for the `shots` pictures; it is created when needed. | Only moves the output. | Safe |
 | `shots_full` | Set to any value to save `shots` at full size instead of 480x270. | Files get far larger and writing them takes longer; has no effect without `shots`. | Caution |
 
+`TOTK_DUMP_RT02=<world milliseconds>` captures a bounded terrain and rigid-mesh diagnostic after a save loads. It requires ray queries, transform feedback and the settings described in the [RT02 stage](ray-tracing/stages/RT02-static-scene.md). The runtime creates a process-specific output folder under `build/rt02` by default. Set `TOTK_DUMP_DIR` to a new subdirectory of the same build root to choose a name. The path within `build/` must use real directories because the capture contains game data.
+
 ## Automated tests and test hooks
 
 | Setting | What it does | Effect of changing it | Safety |
