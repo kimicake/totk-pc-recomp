@@ -270,7 +270,7 @@ static int capture_opacity(VkExec *ex, SceneDraw *draw) {
 
     vk_texture_lock();
     draw->opacity_handle = ex->tex[NVN_SHADER_STAGE_FRAGMENT][16];
-    const VkTexImage *t = vk_exec_bound_sampled_locked(ex, GFX_STAGE_FS, 16, &draw->opacity);
+    const VkTexImage *t = vk_exec_bound_sampled_locked(ex, GFX_STAGE_FS, 16, &draw->opacity, NULL);
     draw->opacity_image = t;
     draw->opacity_token = vk_texture_slot_token(NVN_HANDLE_TEX(draw->opacity_handle));
     int valid = draw->opacity_token && draw->opacity.sampler && draw->opacity.imageLayout == VK_IMAGE_LAYOUT_GENERAL &&
@@ -443,7 +443,7 @@ static int opacity_current(const SceneDraw *draw) {
 }
 
 VkImageView vk_scene_capture_sun(VkExec *ex, const float *c4, const VkTexImage *device,
-                                 const VkTexImage *linear, const VkTexImage *light) {
+                                 const VkTexImage *linear, const VkTexImage *light, VkImageView classes, VkImage scene_image) {
     if (!capture.buffer || !capture.draws || !capture.synced) {
         rt_log("rt03: caster capture unavailable: %u recorded draws, %u synchronized",
                capture.draws, capture.synced);
@@ -600,11 +600,16 @@ VkImageView vk_scene_capture_sun(VkExec *ex, const float *c4, const VkTexImage *
         params.debug = vk_rt03_timing ? 0 : VK_SUN_DEBUG_CUTOUT;
         rt_log("rt04: %u cutout caster draws, %u cutout triangle slots", cutout_draws, triangles - opaque);
     }
+    if (vk_rt05_shadows) {
+        uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
+        params.debug |= 4u | (vk_rt05_shadows == 2 ? 8u : 0u) | ((unsigned)(frame & 63) << 8);
+        if (vk_rt05_shadows == 1 && vk_rt05_debug) params.debug |= 16u;
+    }
     // Rays with no verified hit keep the raster visibility.
     if (omitted) rt_log("rt03: %u over-budget draws omitted from the bounded caster set", omitted);
     VkImageView result = vk_sun_shadow_record(ex, casters, draws, triangles, opaque,
         material ? &material->opacity : NULL, rigid_draw ? &rigid : NULL,
-        capture.buffer, POSITION_BYTES + DRAW_LIMIT * 4, eye, &params, device, linear, light);
+        capture.buffer, POSITION_BYTES + DRAW_LIMIT * 4, eye, &params, device, linear, light, classes, scene_image);
     if (result && rigid_draw) {
         tracked_rigid = *rigid_draw;
         rigid_generation = rigid.generation;

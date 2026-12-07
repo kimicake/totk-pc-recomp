@@ -83,6 +83,10 @@ selected frames. In a single-frame export capture, `TOTK_RT04_PROBE_INDICES` sel
 camera draw with that index count for an isolated ray-visibility capture. The [RT04 stage](ray-tracing/stages/RT04-dynamic-geometry.md) lists the supported
 geometry, capture and motion checks.
 
+RT05 uses `TOTK_DUMP_RT05=<world milliseconds>` to select 16 consecutive frames under the RT04 replay requirements.
+Set `TOTK_RT05_SHADOWS=1` for one-ray reconstruction or `2` for its 64-ray reference. Set `TOTK_RT05_DEBUG=1`
+to export each frame's inspection channels. See the [RT05 stage](ray-tracing/stages/RT05-reconstruction.md).
+
 ## Automated tests and test hooks
 
 | Setting | What it does | Effect of changing it | Safety |

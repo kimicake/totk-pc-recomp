@@ -620,6 +620,27 @@ const GfxShader *gfx_shader_capture_variant(const GfxShader *source, const uint3
     return variant ? mem_insert(variant) : NULL;
 }
 
+const GfxShader *gfx_shader_coverage_variant(const GfxShader *source, const uint32_t *spirv, size_t words,
+                                             uint16_t binding) {
+    for (int kind = 0; kind < GFX_RES_KINDS; kind++) {
+        for (int i = 0; i < source->nres[kind]; i++)
+            if (source->res[kind][i].binding == binding) return NULL;
+    }
+    GfxShader *variant = gfx_shader_own(spirv, words, source->reflection);
+    if (!variant) return NULL;
+    unsigned count = variant->nres[GFX_RES_SSBO];
+    GfxShaderRes *res = realloc(variant->res[GFX_RES_SSBO], (count + 1) * sizeof *res);
+    if (!res) {
+        shader_free(variant);
+        return NULL;
+    }
+    res[count] = (GfxShaderRes){.binding = binding, .slot = GFX_SSBO_RT05_COVERAGE,
+                               .flags = 1, .cbuf_slot = -1, .count = 1};
+    variant->res[GFX_RES_SSBO] = res;
+    variant->nres[GFX_RES_SSBO] = count + 1;
+    return mem_insert(variant);
+}
+
 // The pack, then the loose files (a newer translation of a key the pack holds a bad copy of); NULL when neither has a
 // valid pair (the caller translates again and writes loose files).
 static GfxShader *disk_load(const uint8_t key[32], const uint8_t *iid) {

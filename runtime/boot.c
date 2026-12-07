@@ -400,6 +400,7 @@ void rt_boot(void) {
     if (warm) plat_thread_join(warm);
     else vk_pipeline_prewarm();
     held = plat_now_ms() - held;
+    vk_dump_init(1);
     lw_begin(LW_GAME);   // to the game window (gfx_window_win.c window_main, lw_game_window)
     rt_log("boot: guest starts %llu ms after process start (%llu ms of it waiting for the prewarm)",
            (unsigned long long)(plat_process_uptime_ns() / 1000000), (unsigned long long)held);

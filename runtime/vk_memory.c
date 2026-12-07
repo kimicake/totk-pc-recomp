@@ -1599,6 +1599,13 @@ static uint64_t aw_writer(uint64_t lo, uint64_t hi, uint64_t done, uint64_t belo
     return w;
 }
 
+int vk_mem_gpu_write_pending(uint64_t addr, uint64_t size) {
+    plat_mutex_lock(&aw_lock);
+    int pending = aw_writer(addr, addr + size, vk_sync_fence_done(), UINT64_MAX) != 0;
+    plat_mutex_unlock(&aw_lock);
+    return pending;
+}
+
 // aw_lock: the part to wait for so that value w's writes into [lo, hi) are in guest memory, 0: the whole value
 static uint64_t aw_seq(uint64_t lo, uint64_t hi, uint64_t w) {
     uint64_t q = UINT64_MAX;
@@ -1843,6 +1850,9 @@ void vk_mem_gpu_pending(uint64_t addr, uint64_t size) {
             plat_mutex_unlock_shared(&pool_lock);
         }
         aw_put(addr, addr + size, f ? f : vk_sync_issued() + 1, seq, k);
+    } else if (size && vk_dump_rt05_pending()) {
+        uint64_t f = vk_exec_recording_fence();
+        aw_add(addr, addr + size, f ? f : vk_sync_issued() + 1, 0);
     }
     if (!shadow_on || !size) return;
     uint64_t lo = addr, hi = addr + size;

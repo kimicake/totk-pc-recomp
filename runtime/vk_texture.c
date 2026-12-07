@@ -2965,6 +2965,12 @@ VkSampler vk_sampler_by_id(int id) {
     return v;
 }
 
+int vk_sampler_bound_params_locked(int id, VkSampler bound, samp_par *out) {
+    if (!bound || id < 0 || id >= nsslots || !sslots[id].used || sslots[id].s != bound) return 0;
+    *out = sslots[id].p;
+    return 1;
+}
+
 int vk_sampler_params(int id, samp_par *out) {
     lock();
     int ok = id >= 0 && id < nsslots && sslots[id].used;

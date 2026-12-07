@@ -827,6 +827,7 @@ void vk_exec_pass_begin(VkExec *ex) {
                           .pColorAttachments = ca,
                           .pDepthAttachment = ex->pass_depth ? &da : NULL,
                           .pStencilAttachment = ex->pass_stencil ? &sa : NULL};
+    if (vk_dump_armed) vk_dump_rt05_class_begin(ex);
     vkCmdBeginRendering(ex->cb, &ri);
     ex->fr.passes++;
     ex->recorded++;
@@ -921,6 +922,8 @@ static void clear_attachment(VkExec *ex, const VkClearAttachment *a) {
     VkClearRect cr = {vk_exec_scissor(ex), 0, ex->pass_layers};
     if (!cr.rect.extent.width || !cr.rect.extent.height) return;
     vkCmdClearAttachments(ex->cb, 1, a, 1, &cr);
+    if (vk_dump_armed && vk_rt05_shadows)
+        vk_dump_rt05_image_write(ex, a->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT ? ex->color[a->colorAttachment].img : ex->depth.img);
     ex->recorded++;
     ex->fb_dirty |= a->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT ? 1u << a->colorAttachment : 0x100u;
 }
@@ -947,6 +950,7 @@ static void clear_color(VkExec *ex, const p_clear_color *c) {
         vk_exec_barrier(ex);
         VkImageSubresourceRange r = {VK_IMAGE_ASPECT_COLOR_BIT, t->level, 1, t->base_layer, t->layers};
         vkCmdClearColorImage(ex->cb, t->image, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &r);
+        if (vk_dump_armed && vk_rt05_shadows) vk_dump_rt05_image_write(ex, t->img);
         ex->recorded++;
         vk_texture_gpu_written(t->tex);
         return;
@@ -975,6 +979,7 @@ static void clear_ds(VkExec *ex, const p_clear_ds *c) {
         vk_exec_barrier(ex);
         VkImageSubresourceRange r = {asp, t->level, 1, t->base_layer, t->layers};
         vkCmdClearDepthStencilImage(ex->cb, t->image, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r);
+        if (vk_dump_armed && vk_rt05_shadows) vk_dump_rt05_image_write(ex, t->img);
         ex->recorded++;
         vk_texture_gpu_written(t->tex);
         return;
@@ -1866,7 +1871,7 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
     VkExec *ex = &X;
     SC.rec_t0 = kern_now_ns();
     vk_exec_drawcut_begin();
-    if (!x_ready) state_reset(ex), vk_dump_init(), x_ready = 1;
+    if (!x_ready) state_reset(ex), vk_dump_init(0), x_ready = 1;
     const tex_t *keep[9];   // the render targets carry over to this submission (set_rt compares them by pointer)
     memcpy(keep, ex->rt.color, sizeof ex->rt.color);
     keep[8] = ex->rt.depth;

@@ -33,6 +33,8 @@ layout(push_constant) uniform Camera {
 } frame;
 const uint DEBUG_CUTOUT = 1u;
 const uint DEBUG_MOTION = 2u;
+const uint RT05_RECONSTRUCT = 4u;
+const uint RT05_REFERENCE = 8u;
 
 bool receiver(ivec2 pixel, ivec2 size, out vec3 p) {
     p = vec3(0);
@@ -103,7 +105,7 @@ int cutout_coverage(Cutout d, vec3 weight) {
 }
 
 // The third channel is the nearest blocker distance divided by 2 m, clamped to the contact range.
-vec3 visibility(ivec2 pixel, inout uvec4 cutout_counts, inout uint extra_blockers) {
+vec3 visibility(ivec2 pixel, bool reference, inout uvec4 cutout_counts, inout uint extra_blockers) {
     ivec2 size = textureSize(linear_depth, 0);
     vec3 p, l, r, t, b;
     if (!receiver(pixel, size, p)) return vec3(0.0, 1.0, 1.0);
@@ -118,17 +120,32 @@ vec3 visibility(ivec2 pixel, inout uvec4 cutout_counts, inout uint extra_blocker
     vec3 n = normalize(cross(dx, dy));
     if (dot(n, p) > 0) n = -n;
     if (!(dot(n, frame.sun.xyz) > .05)) return vec3(0.5, 1.0, 1.0);
-    vec3 sun = frame.sun.xyz;
+    bool reconstruct = (frame.debug & RT05_RECONSTRUCT) != 0u;
+    vec3 sun = reconstruct ? normalize(view_to_world(frame.sun.xyz)) : frame.sun.xyz;
     vec3 tangent = normalize(cross(sun, abs(sun.y) < .8 ? vec3(0, 1, 0) : vec3(1, 0, 0)));
+    if (reconstruct) {
+        // Match the world-space disk basis of tools/rt03_shadows.py sun_disk during camera turns.
+        vec3 a = abs(sun);
+        vec3 axis = a.x <= a.y && a.x <= a.z ? vec3(1, 0, 0) :
+                    a.y <= a.z ? vec3(0, 1, 0) : vec3(0, 0, 1);
+        tangent = normalize(cross(sun, axis));
+    }
     vec3 bitangent = cross(sun, tangent);
     vec3 origin = view_to_world(p + .02 * n);
-    const int samples = 8;
+    int samples = reconstruct ? (reference ? 64 : 1) : 8;
+    // Each texel visits the complete reference disk over 64 real frames.
+    uvec2 texel = uvec2(pixel / 2);
+    uint scramble = texel.x * 0x9e3779b9u + texel.y * 0x85ebca6bu;
+    uint phase = ((scramble ^ (scramble >> 16)) + 37u * (frame.debug >> 8)) & 63u;
     int open = 0;
     float nearest = 2.0;
     for (int i = 0; i < samples; i++) {
-        float radius = sqrt((float(i) + .5) / samples) * .004653;
-        float angle = float(i) * 2.39996323;
-        vec3 direction = view_to_world(normalize(sun + radius * (cos(angle) * tangent + sin(angle) * bitangent)));
+        int index = samples == 1 ? int(phase) : i;
+        float radius = sqrt((float(index) + .5) / (reconstruct ? 64.0 : 8.0)) *
+                       (reconstruct ? tan(radians(.2666)) : .004653);
+        float angle = float(index) * 2.39996323;
+        vec3 direction = normalize(sun + radius * (cos(angle) * tangent + sin(angle) * bitangent));
+        if (!reconstruct) direction = view_to_world(direction);
         rayQueryEXT ray;
         uint flags = frame.sun.w > 0.0 ? 0u : gl_RayFlagsOpaqueEXT;
         rayQueryInitializeEXT(ray, scene, flags, 0xff, origin, .005, direction, 64.0);
@@ -180,9 +197,10 @@ void main() {
     uint extra_blockers = 0;
     bool motion_probe = (frame.debug & DEBUG_MOTION) != 0u;
     vec3 status = outside && (raster.a > 0 || motion_probe) ?
-        visibility(pixel, cutout_counts, extra_blockers) : vec3(0.0, 1.0, 1.0);
+        visibility(pixel, (frame.debug & RT05_REFERENCE) != 0u, cutout_counts, extra_blockers) : vec3(0.0, 1.0, 1.0);
     vec3 trace = status;
-    if (status.y < raster.a) {
+    bool reconstruct = (frame.debug & RT05_RECONSTRUCT) != 0u;
+    if (status.y < raster.a || (reconstruct && status.x == 1.0)) {
         ivec2 size = textureSize(linear_depth, 0);
         vec3 center;
         receiver(pixel, size, center);
@@ -192,16 +210,24 @@ void main() {
             for (int x = -2; x <= 1; x++) {
                 ivec2 q = clamp(pixel + ivec2(x, y), ivec2(0), size - 1);
                 vec3 other;
-                if (!receiver(q, size, other) || abs(other.z - center.z) >= max(.03, -.02 * center.z))
+                if (!receiver(q, size, other) || abs(other.z - center.z) >= max(.03, -.02 * center.z)) {
                     status.y = 1.0;
+                    if (reconstruct) status = vec3(0.5, 1.0, 1.0);
+                }
             }
     }
     float alpha = min(raster.a, status.y);
     if ((frame.debug & DEBUG_CUTOUT) != 0u) {
-        float without_cutout = min(raster.a, status.y + float(extra_blockers) / 8.0);
+        float samples = reconstruct ? ((frame.debug & RT05_REFERENCE) != 0u ? 64.0 : 1.0) : 8.0;
+        float without_cutout = min(raster.a, status.y + float(extra_blockers) / samples);
         cutout_counts.x = min(cutout_counts.x, 127u);
         if (cutout_darkens_output(alpha, without_cutout)) cutout_counts.x |= 128u;
         imageStore(cutout_status, p, vec4(min(cutout_counts, uvec4(255))) / 255.0);
+    }
+    // Capture the 64-ray comparison against the exact same animated scene and receiver footprint.
+    if ((frame.debug & 16u) != 0u) {
+        float reference = status.x == 1.0 ? visibility(pixel, true, cutout_counts, extra_blockers).y : 1.0;
+        imageStore(cutout_status, p, vec4(reference, 0, 0, 1));
     }
     if (motion_probe) status = trace;
     imageStore(ray_status, p, vec4(status.xy, raster.a, status.z));

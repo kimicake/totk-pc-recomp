@@ -1887,7 +1887,12 @@ static void tex_info_full(VkExec *ex, const GfxShaderRes *r, uint64_t h, int sto
         int hv;
         const VkTexImage *img = vk_texture_by_id_locked((int)(h & 0xfffff), &v, &hv);
         if (img) view = get_view(ex, img, &v, hv, r->type, storage), *image = img->image;
-        if (img && storage) vk_texture_storage_bound_locked(img);
+        if (img && storage) {
+            vk_texture_storage_bound_locked(img);
+            // Use the image selected for this descriptor while the slot remains locked.
+            if (view && (r->flags & 4) && vk_dump_armed && vk_rt05_shadows)
+                vk_dump_rt05_image_write(ex, img);
+        }
         if (img && !storage && ex->nfbl && in_fbl(ex, img->image)) layout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
         if (!storage && !separate) {
             // A depth texture sampled without a compare reads one texel on the Switch, whatever the sampler's filter:
@@ -2878,7 +2883,9 @@ static inline int bi_again(const BiTest *t, const VkExecDirty *dt, int fl, uint8
 
 static VkViewport draw_viewport(VkExec *ex);
 
-static void bind_resources(VkExec *ex, const VkPipeInfo *info, const uint64_t *bgt, const uint64_t *bgb) {
+// Return which RT05 coverage operation the draw bound. Emission still follows.
+static int bind_resources(VkExec *ex, const VkPipeInfo *info, const uint64_t *bgt, const uint64_t *bgb,
+                          const p_draw_idx *indexed, int coverage_variant) {
     VkExecDraw *D = ex->draw;
     VkWriteDescriptorSet *w = ex->draw->w;
     VkBufferView *bv = ex->draw->bv;
@@ -2891,7 +2898,22 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info, const uint64_t *b
     int fl = 0;
     const BiTest *bt = bim ? bi_plan(ex, info, bgt, bgb, &fl) : NULL;
     int rt03 = gfx && vk_rt03_ready && vk_rt03_sun_pending(ex, &D->B.st);
-    int inc = bt != NULL && !rt03;
+    int replacing = coverage_variant == VK_RT05_REPLACED && vk_rt05_scene_mask_pending(ex) &&
+                    vk_rt05_replaces_rgb(&D->B.st, 0, vk_pipeline_target_wmask(&D->B.st, 0));
+    int rt05_storage = 0;
+    if (gfx && vk_dump_armed && vk_rt05_shadows && !ex->chunked && vk_dump_geometry_active()) {
+        for (uint32_t i = 0; i < info->n_bindings; i++) {
+            const VkPipeBinding *b = &info->bindings[i];
+            if (b->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && b->res && (b->res->flags & 4)) {
+                rt05_storage = 1;
+                break;
+            }
+        }
+    }
+    // Revisit writable image descriptors so RT05 observes the image for each recorded draw.
+    int track_class = coverage_variant == VK_RT05_UNVERIFIED_CLASS && vk_dump_rt05_class_mask_ready(ex);
+    int private_bind = rt03 || replacing || rt05_storage || track_class;
+    int inc = bt != NULL && !private_bind;
     VkDescSlot *d = bim ? D->BI.d : ex->draw->d;
     BiMeta *meta = bim ? D->BI.meta : NULL;
     int skip = gfx && bim != 1 ? bind_skip_on() : 0, same = 0, was_valid = D->B.res_valid;
@@ -2908,15 +2930,15 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info, const uint64_t *b
         }
         int fsame = ftrack && frag_sig(ex, frl);
         if (ftrack) fs_count(D, 0);
-        if (same && was_valid && skip == 1 && !rt03) {
+        if (same && was_valid && skip == 1 && !private_bind) {
             for (int i = 0; i < D->RS.ncnt && vk_mem_counting; i++) vk_mem_count(D->RS.cnt[i].cls, D->RS.cnt[i].use, D->RS.cnt[i].bytes);
             D->BS.bind_skip++;
             ex->recorded++;
             if (ftrack) fs_count(D, 1);
             else D->B.fs_valid = 0;
-            return;
+            return 0;
         }
-        fcand = !rt03 && fsame && D->B.fs_valid && D->B.ds_last[1] && D->B.ds_last_layout[1] == info->set_layout1 &&
+        fcand = !private_bind && fsame && D->B.fs_valid && D->B.ds_last[1] && D->B.ds_last_layout[1] == info->set_layout1 &&
                 D->DS.n[1] == frl->f.fnd * (uint32_t)sizeof(VkDescSlot);
         D->B.fs_valid = 0;    // until the build below ends
         D->B.res_valid = 0;   // until the build below ends
@@ -2939,7 +2961,7 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info, const uint64_t *b
         for (uint32_t i = 0; i < info->n_bindings; i++) n += info->bindings[i].count ? info->bindings[i].count : 1;
         memcpy(D->BI.old, d, n * sizeof *d), memcpy(D->BI.mold, meta, n * sizeof *meta);
     }
-    VkDescSlot *sun_desc = NULL;
+    VkDescSlot *sun_desc = NULL, *coverage_desc = NULL;
     uint64_t sun_texture = 0;
     uint32_t sun_binding = 0, sun_set = 0;
     uint32_t nd = 0;
@@ -3015,7 +3037,12 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info, const uint64_t *b
         } else if (b->kind == GFX_RES_UBO) {
             for (uint32_t k = 0; k < cnt; k++) BI_CUR(k), o[k].buffer = ubo_info(ex, st, r->slot + (int)k);
         } else if (b->kind == GFX_RES_SSBO) {
-            for (uint32_t k = 0; k < cnt; k++) BI_CUR(k), o[k].buffer = ssbo_info(ex, st, r, r->flags & 1);
+            if (r->slot == GFX_SSBO_RT05_COVERAGE) {
+                coverage_desc = o;
+                o->buffer = zero_info(sizeof(uint32_t));
+            } else {
+                for (uint32_t k = 0; k < cnt; k++) BI_CUR(k), o[k].buffer = ssbo_info(ex, st, r, r->flags & 1);
+            }
         } else if (b->kind == GFX_RES_TEX || b->kind == GFX_RES_IMG) {
             int img = b->kind == GFX_RES_IMG;
             if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || b->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
@@ -3083,9 +3110,22 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info, const uint64_t *b
         nd += cnt;
     }
     // The composite's filter constants must come from this draw's finished descriptor build.
-    if (sun_desc) {
-        VkImageView view = vk_rt03_sun_view(ex, sun_texture, &D->B.st, draw_viewport(ex));
+    int rt05_bound = 0;
+    if (track_class && coverage_desc) {
+        coverage_desc->buffer = vk_sun_composite_mask();
+        rt05_bound = VK_RT05_UNVERIFIED_CLASS;
+        D->RS.volatile_ = 1;
+    }
+    if (replacing && coverage_desc) {
+        coverage_desc->buffer = vk_sun_composite_mask();
+        rt05_bound = VK_RT05_REPLACED;
+        D->RS.volatile_ = 1;
+    }
+    if (sun_desc && (!vk_rt05_shadows || coverage_desc)) {
+        VkImageView view = vk_rt03_sun_view(ex, sun_texture, &D->B.st, draw_viewport(ex), indexed);
         if (view) {
+            rt05_bound = vk_rt05_shadows ? VK_RT05_COVERED : 0;
+            if (rt05_bound) coverage_desc->buffer = vk_sun_composite_mask();
             sun_desc->image.imageView = view;
             sun_desc->w[2] = VK_IMAGE_LAYOUT_GENERAL;
             D->RS.volatile_ = 1;
@@ -3179,6 +3219,7 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info, const uint64_t *b
     }
     if (bim) D->BI.info = info;
     ex->recorded++;
+    return rt05_bound;
 }
 
 // ---- draws
@@ -3691,7 +3732,9 @@ static int anv_vs_barrier(void) {
 }
 
 // Pass, shaders, pipeline, fixed state and resources for a draw. 0: the draw is skipped.
-static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
+enum { DRAW_READY = 1, DRAW_RT05_COMPOSITE, DRAW_RT05_CLASS_TRACKED };
+static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart, const p_draw_idx *indexed,
+                        int verified_packet) {
     VkExecDraw *D = ex->draw;
     if (ex->render_disabled) return 0;
     cb_res(ex);
@@ -3809,11 +3852,74 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
         if (vk_rt03_warm) {
             vk_pipeline_graphics_capture(&variant, NULL, 1);
         } else {
-            capture_pipe = vk_pipeline_graphics_capture(&variant, &capture_info, 0);
+            // A camera transition can first expose this caster during the RT05 burst.
+            // Queue a missing variant without waiting; this draw uses raster until the worker finishes.
+            capture_pipe = vk_pipeline_graphics_capture(&variant, &capture_info, capture && vk_rt05_shadows);
             if (capture_pipe) {
                 s = variant;
                 sp = &s;
                 vs = capture_vs;
+                pg_hit = D->B.st_pm = 0;
+            }
+        }
+    }
+    int coverage_variant = 0;
+    if (!capture_pipe && vk_rt05_shadows && indexed && indexed->instances == 350 &&
+        ex->pass_w == VK_RT05_COVERAGE_WIDTH && ex->pass_h == VK_RT05_COVERAGE_HEIGHT &&
+        ex->depth.format == VK_FORMAT_D16_UNORM) {
+        int light = verified_packet && vk_rt03_sun_pending(ex, sp);
+        int replacement = verified_packet && vk_rt05_scene_mask_pending(ex);
+        int kind = 0;
+        const GfxShader *coverage_fs = light || replacement || vk_rt05_coverage_warm()
+                                   ? vk_rt05_coverage_shader(fs, &kind) : NULL;
+        if (coverage_fs) {
+            VkPipeState variant = *sp;
+            variant.fs = coverage_fs;
+            VkPipeline ready = vk_pipeline_graphics_capture(&variant, &capture_info, 1);
+            if (ready && (kind == VK_RT05_COVERED ? light : replacement)) {
+                coverage_variant = kind;
+                capture_pipe = ready;
+                s = variant;
+                sp = &s;
+                pg_hit = D->B.st_pm = 0;
+            }
+        }
+    }
+    int class_write = !coverage_variant && vk_rt05_shadows && (capture || vk_rt05_coverage_warm()) ?
+                      vk_rt05_class_write(ex, sp) : 0;
+    if (class_write >= VK_RT05_UNVERIFIED_CLASS) {
+        const GfxShader *class_fs = vk_rt05_class_shader(fs, class_write);
+        if (class_fs) {
+            VkPipeState variant = *sp;
+            variant.fs = class_fs;
+            const VkPipeInfo *class_info = NULL;
+            VkPipeline ready = vk_pipeline_graphics_capture(&variant, &class_info, 1);
+            if (vk_rt03_warm && capture_vs != raster_vs) {
+                VkPipeState posed = variant;
+                posed.vs = capture_vs;
+                vk_pipeline_graphics_capture(&posed, NULL, 1);
+            }
+            if (!ready && capture && vk_dump_rt05_class_mask_ready(ex)) {
+                // A new camera can expose several class writers in one scene. Share their wait budget.
+                static uint64_t class_wait_frame, class_wait_until;
+                uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
+                uint64_t now = kern_now_ns();
+                if (class_wait_frame != frame) {
+                    class_wait_frame = frame;
+                    class_wait_until = now + 6000000;
+                }
+                if (now < class_wait_until) {
+                    int pending;
+                    uint32_t wait_ms = (uint32_t)((class_wait_until - now) / 1000000);
+                    ready = vk_pipeline_graphics_async(&variant, &class_info, &pending, wait_ms);
+                }
+            }
+            if (ready && capture && vk_dump_rt05_class_mask_ready(ex)) {
+                coverage_variant = VK_RT05_UNVERIFIED_CLASS;
+                capture_pipe = ready;
+                capture_info = class_info;
+                s = variant;
+                sp = &s;
                 pg_hit = D->B.st_pm = 0;
             }
         }
@@ -3914,6 +4020,8 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     if (pending) return 0;   // a background worker is building it: the draw is skipped until it is ready
     if (!p || !info) return warn_once(W_PIPELINE, "a graphics pipeline could not be created: draws with it are skipped"), 0;
     bind_pipeline(ex, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    // The binding memo describes the instrumented pipeline. Draw admission still checks the native shader.
+    if (coverage_variant) s.fs = fs;
     // On a generation hit the state recorded last is the memo's when st_pm says so (both were the last draw's).
     int st_same = D->B.st_valid && (pg_take && D->B.st_pm ? 1 : MX_EQ(&D->B.st, sp, sizeof *sp));
     if (pg_hit && pg == 2 && D->B.st_valid && D->B.st_pm && !st_same)
@@ -3942,7 +4050,7 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
         MX_CPY(&D->B.st, sp, sizeof *sp), D->B.st_valid = 1;
         if (ex->mark && ex->fr.draws == ex->mark_draws0) ex->mark->first[0] = vs, ex->mark->first[1] = fs;
     }
-    D->B.st_pm = D->PM.valid;   // st is this draw's state, which PM holds while valid
+    D->B.st_pm = D->PM.valid && !coverage_variant;
     vk_dlaa_draw(ex);
     int mo = ex->chunked && vk_objmv_wanted();
     if (mo) plat_mutex_lock(&mo_lock);
@@ -3953,19 +4061,25 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
     repeat_stats(ex, info);
     if (bim) bi_gt(ex, bgt), bi_gb(ex, bgb);
     if (bim == 2) bi_census(ex, info, sp, bgt, bgb, bsg, sm_hit);   // on counts nothing: it is what gets timed
-    bind_resources(ex, info, bim ? bgt : NULL, bgb);
+    const p_draw_idx *lighting = vk_rt05_shadows && !verified_packet ? NULL : indexed;
+    int rt05_bound = bind_resources(ex, info, bim ? bgt : NULL, bgb, lighting, coverage_variant);
     if (fbl & ex->fb_dirty) feedback_barrier(ex);
     else if (ex->in_pass && anv_vs_barrier() && gfx_shader_resources(vs, GFX_RES_SSBO, &(const GfxShaderRes *){0}))
         { uint32_t keep = ex->fb_dirty; feedback_barrier(ex); ex->fb_dirty = keep; }   // keep fb_dirty: feedback_prepare learns from it
     feedback_written(ex, sp);
     bind_vertex_buffers(ex);
-    if (vk_dump_armed) vk_dump_draw(ex, sp, p, info);
+    if (vk_dump_armed) {
+        VkViewport viewport = capture && vk_rt05_shadows ? draw_viewport(ex) : (VkViewport){0};
+        vk_dump_draw(ex, sp, p, info, viewport, lighting, rt05_bound == VK_RT05_REPLACED);
+    }
     if (vk_hdr_track) vk_hdr_draw(ex, info);
     vk_exec_oq_draw(ex);
     if (bim) bi_done(ex, info, sp, bgt, bgb, bsg);
     // barrier_merge: noted last, in the pass the draw is recorded in (bind_resources may restart the pass, ub_written)
     if (ex->bmerge && !ex->pass_storage && (shader_may_write_storage(vs) || shader_may_write_storage(fs))) ex->pass_storage = 1;
-    return 1;
+    if (rt05_bound == VK_RT05_COVERED) return DRAW_RT05_COMPOSITE;
+    if (rt05_bound == VK_RT05_UNVERIFIED_CLASS) return DRAW_RT05_CLASS_TRACKED;
+    return DRAW_READY;
 }
 
 // ---- per-object motion
@@ -4769,7 +4883,9 @@ static void bind_index(VkExec *ex, const void *data, uint64_t bytes, VkIndexType
 static void op_draw(VkExec *ex, const p_draw *d) {
     VkExecDraw *D = ex->draw;
     D->c0_binst = (uint32_t)d->base_instance;
-    if (d->count <= 0 || !prepare_draw(ex, d->prim, d->count, 0)) return;
+    if (d->count <= 0) return;
+    int prepared = prepare_draw(ex, d->prim, d->count, 0, NULL, 0);
+    if (!prepared) return;
     if (vk_dump_armed && vk_dump_geometry_active()) vk_scene_capture_skip(ex, VK_SCENE_NON_INDEXED);
     ex->fr.draws++;
     uint32_t inst = d->instances > 0 ? (uint32_t)d->instances : 1, first = (uint32_t)d->first, n = (uint32_t)d->count;
@@ -4796,6 +4912,8 @@ static void op_draw(VkExec *ex, const p_draw *d) {
         vkCmdDraw(ex->cb, n, inst, first, (uint32_t)d->base_instance);
     }
     ex->recorded++;
+    if (vk_dump_armed && vk_dump_geometry_active())
+        vk_dump_rt05_class_drawn(ex, &D->B.st, prepared == DRAW_RT05_CLASS_TRACKED);
 }
 
 // Primitive restart of an indexed draw. NVN restarts strips wherever an index equals the SetPrimitiveRestart value;
@@ -4837,13 +4955,17 @@ VkDescriptorBufferInfo vk_exec_uniform_descriptor(VkExec *ex, int gfx_stage, int
     return (VkDescriptorBufferInfo){0};
 }
 
-static int view_belongs_to_image(const ViewNode *views, VkImageView view) {
-    for (const ViewNode *entry = views; entry; entry = entry->next)
-        if (entry->view == view) return 1;
+static int view_belongs_to_image(const ViewNode *views, VkImageView view, uint32_t *mapping) {
+    for (const ViewNode *entry = views; entry; entry = entry->next) {
+        if (entry->view != view) continue;
+        if (mapping) *mapping = entry->k.swz;
+        return 1;
+    }
     return 0;
 }
 
-const VkTexImage *vk_exec_bound_sampled_locked(VkExec *ex, int stage, int slot, VkDescriptorImageInfo *out) {
+const VkTexImage *vk_exec_bound_sampled_locked(VkExec *ex, int stage, int slot, VkDescriptorImageInfo *out,
+                                               uint32_t *mapping) {
     const VkPipeInfo *info = ex->draw->PM.info;
     const VkDescSlot *descs = bind_inc_mode() ? ex->draw->BI.d : ex->draw->d;
     if (!info || !ex->draw->PM.valid) return NULL;
@@ -4859,7 +4981,7 @@ const VkTexImage *vk_exec_bound_sampled_locked(VkExec *ex, int stage, int slot, 
             const VkTexImage *texture = vk_texture_cached_slot_locked(NVN_HANDLE_TEX(handle));
             // A guest thread can register a new slot after the descriptor was bound.
             if (!texture || !views_by_image.klen ||
-                !view_belongs_to_image(nvn_hm_get(&views_by_image, &texture->image), image.imageView))
+                !view_belongs_to_image(nvn_hm_get(&views_by_image, &texture->image), image.imageView, mapping))
                 return NULL;
             *out = image;
             return texture;
@@ -4913,6 +5035,31 @@ static VkSceneVertexInput capture_joint_input(const VkExecDraw *draw) {
                                 draw->B.st.vstream[stream].stride};
 }
 
+static int resolve_draw_indices(const p_draw_idx *d, uint64_t bytes, uint32_t index_size, VkMemSpan *span) {
+    if (!vk_mem_resolve(d->ibuf, bytes, span))
+        return warn_once(W_INDEX, "index buffer %#llx is not backed: draws with it are skipped", (unsigned long long)d->ibuf), 0;
+    if (d->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE && span->alloc)
+        return warn_once(W_INDEX, "byte indices in device-local memory: draw skipped"), 0;
+    if (span->offset % index_size)
+        return warn_once(W_INDEX, "index buffer %#llx is not aligned to its index size: draw skipped", (unsigned long long)d->ibuf), 0;
+    return 1;
+}
+
+static int rt05_index_packet(const p_draw_idx *d, VkMemSpan *span, uint64_t bytes, int restart) {
+    if (d->prim != NVN_DRAW_PRIMITIVE_TRIANGLES || (d->count != 3 && d->count != 6) ||
+        d->base_vertex || d->base_instance || restart ||
+        (d->itype != NVN_INDEX_TYPE_UNSIGNED_BYTE && (d->itype != NVN_INDEX_TYPE_UNSIGNED_SHORT || d->count != 6)))
+        return 0;
+    // A guest import or its synced mirror can contain a newer GPU write than the host can see.
+    if (vk_mem_span_inplace(span) != 1 || vk_mem_gpu_write_pending(d->ibuf, bytes)) return 0;
+    if (d->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT) VK_MEM_USE(*span);
+    // The observed lighting shaders use this fullscreen triangle or the two triangles of its quad.
+    static const uint8_t byte_quad[] = {0, 2, 1, 1, 2, 3};
+    static const uint16_t short_quad[] = {0, 2, 1, 1, 2, 3};
+    const void *indices = (const void *)(uintptr_t)d->ibuf;
+    return !memcmp(indices, d->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE ? (const void *)byte_quad : short_quad, bytes);
+}
+
 static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
     VkExecDraw *D = ex->draw;
     D->c0_binst = (uint32_t)d->base_instance;
@@ -4923,19 +5070,25 @@ static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
         return warn_once(W_INDEX, "index type %d is unknown: draw skipped", d->itype);
     }
     int restart = restart_for(ex, d->prim, d->itype);
-    if (d->count <= 0 || !prepare_draw(ex, d->prim, d->count, restart)) return;
-    ex->fr.draws++;
-    uint64_t bytes = (uint64_t)d->count * isize[d->itype];
+    if (d->count <= 0) return;
+    uint32_t index_size = isize[d->itype];
+    uint64_t bytes = (uint64_t)d->count * index_size;
     VkMemSpan sp;
-    if (!vk_mem_resolve(d->ibuf, bytes, &sp)) {
+    // RT05 observes lighting inputs during preparation. Rejected indexed draws must never reach those hooks.
+    int early_indices = geometry && vk_rt05_shadows;
+    if (early_indices && !resolve_draw_indices(d, bytes, index_size, &sp)) {
+        vk_scene_capture_skip(ex, VK_SCENE_RANGE);
+        return;
+    }
+    int verified_packet = early_indices && rt05_index_packet(d, &sp, bytes, restart);
+    int prepared = prepare_draw(ex, d->prim, d->count, restart, d, verified_packet);
+    if (!prepared) return;
+    ex->fr.draws++;
+    if (!early_indices && !resolve_draw_indices(d, bytes, index_size, &sp)) {
         if (geometry) vk_scene_capture_skip(ex, VK_SCENE_RANGE);
-        return warn_once(W_INDEX, "index buffer %#llx is not backed: draws with it are skipped", (unsigned long long)d->ibuf);
+        return;
     }
     if (d->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE) {   // no uint8 index type here: widen (host-readable backing only)
-        if (sp.alloc) {
-            if (geometry) vk_scene_capture_skip(ex, VK_SCENE_RANGE);
-            return warn_once(W_INDEX, "byte indices in device-local memory: draw skipped");
-        }
         vk_mem_count(sp.cls, VK_MUSE_CPU_READ, bytes);
         vk_mem_count(VK_MCLS_SCRATCH, VK_MUSE_IB, 2 * bytes);
         uint16_t *ix = malloc(sizeof *ix * (size_t)d->count);
@@ -4946,9 +5099,6 @@ static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
         }
         bind_index(ex, ix, sizeof *ix * (size_t)d->count, VK_INDEX_TYPE_UINT16);
         free(ix);
-    } else if (sp.offset % isize[d->itype]) {
-        if (geometry) vk_scene_capture_skip(ex, VK_SCENE_RANGE);
-        return warn_once(W_INDEX, "index buffer %#llx is not aligned to its index size: draw skipped", (unsigned long long)d->ibuf);
     } else {
         VK_MEM_USE(sp);
         VK_AHEAD_READ(sp, d->ibuf, bytes, VK_MUSE_IB);
@@ -4962,10 +5112,21 @@ static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
     if (!family || !vk_scene_capture_draw(ex, &D->B.st, d, family, capture_vertex_range(D),
                                           draw_viewport(ex), vk_exec_bound_uniform(ex, GFX_STAGE_VS, 4, 224, 0),
                                           vk_exec_bound_uniform(ex, GFX_STAGE_VS, 7, 64, 0), &joints)) {
+        VkQueryPool coverage = VK_NULL_HANDLE;
+        if (prepared == DRAW_RT05_COMPOSITE) {
+            coverage = vk_sun_composite_query();
+            vkCmdBeginQuery(ex->cb, coverage, 0, 0);
+        }
         vkCmdDrawIndexed(ex->cb, (uint32_t)d->count, d->instances > 0 ? (uint32_t)d->instances : 1, 0, d->base_vertex,
                          (uint32_t)d->base_instance);
         ex->recorded++;
+        if (coverage) {
+            vkCmdEndQuery(ex->cb, coverage, 0);
+            ex->recorded += 2;
+            vk_dump_rt05_composite_drawn(ex);
+        }
     }
+    if (geometry) vk_dump_rt05_class_drawn(ex, &D->B.st, prepared == DRAW_RT05_CLASS_TRACKED);
     if (d->itype != NVN_INDEX_TYPE_UNSIGNED_BYTE) mvobj_draw(ex, d, sp.buffer, sp.offset);
 }
 
@@ -4982,7 +5143,8 @@ static void op_draw_idx_ind(VkExec *ex, const p_draw_idx_ind *d) {
         return warn_once(W_INDIRECT, "indirect draw arguments at %#llx are not backed or not aligned: draws skipped", (unsigned long long)d->ind);
     if (!vk_mem_resolve(d->ibuf, 1, &ib) || ib.offset % (d->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT ? 2 : 4))
         return warn_once(W_INDEX, "index buffer %#llx is not backed or not aligned: indirect draws skipped", (unsigned long long)d->ibuf);
-    if (!prepare_draw(ex, d->prim, 0x7fffffff, restart_for(ex, d->prim, d->itype))) return;
+    int prepared = prepare_draw(ex, d->prim, 0x7fffffff, restart_for(ex, d->prim, d->itype), NULL, 0);
+    if (!prepared) return;
     ex->fr.draws++;
     VK_MEM_USE(ip);
     VK_MEM_USE(ib);
@@ -4992,6 +5154,8 @@ static void op_draw_idx_ind(VkExec *ex, const p_draw_idx_ind *d) {
     if (vk_dump_armed && vk_dump_geometry_active()) vk_scene_capture_skip(ex, VK_SCENE_INDIRECT);
     vkCmdDrawIndexedIndirect(ex->cb, ip.buffer, ip.offset, 1, sizeof(VkDrawIndexedIndirectCommand));
     ex->recorded += 2;
+    if (vk_dump_armed && vk_dump_geometry_active())
+        vk_dump_rt05_class_drawn(ex, &D->B.st, prepared == DRAW_RT05_CLASS_TRACKED);
     vk_mem_count(ip.cls, VK_MUSE_IND, sizeof(VkDrawIndexedIndirectCommand));
     VK_MEM_BOUND(ip);
     VK_MEM_BOUND(ib);
@@ -5084,7 +5248,7 @@ static void op_dispatch(VkExec *ex, const p_dispatch *d) {
     bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, p);
     D->c0_dim[0] = (uint32_t)d->x, D->c0_dim[1] = (uint32_t)d->y, D->c0_dim[2] = (uint32_t)d->z;
     D->twin_dispatch = 1;
-    bind_resources(ex, info, NULL, NULL);
+    bind_resources(ex, info, NULL, NULL, NULL, 0);
     D->twin_dispatch = 0;
     VkPassMark *m = dispatch_mark(ex, cs, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
     vkCmdDispatch(ex->cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
@@ -5116,7 +5280,7 @@ static void op_dispatch_ind(VkExec *ex, const p_dispatch_ind *d) {
     D->c0_dim[0] = D->c0_dim[1] = D->c0_dim[2] = 0;
     D->B.c0_valid[2] = 0;   // a fresh c0 range: the copy below must not change one an earlier dispatch reads
     D->twin_dispatch = 1;
-    bind_resources(ex, info, NULL, NULL);
+    bind_resources(ex, info, NULL, NULL, NULL, 0);
     D->twin_dispatch = 0;
     if (D->B.c0_valid[2]) {   // the shader binds c0
         VkBufferCopy cp = {ip.offset, D->B.c0_off[2] + 0x200, sizeof(VkDispatchIndirectCommand)};

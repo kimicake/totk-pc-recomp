@@ -264,7 +264,18 @@ int main(void) {
         end = dump.index('typedef struct { char *s;', start)
         times = dump.index('static unsigned capture_times(')
         init = dump.index('void vk_dump_init(', times)
+        guard_end = dump.index('    const char *d = cfg_get("TOTK_DUMP_DIR");', init)
+        guard = dump[init:guard_end].replace('void vk_dump_init(', 'static void route(') + '    routed++;\n}\n'
+        boot = (ROOT / 'runtime' / 'boot.c').read_text().split('void rt_boot(void)', 1)[1]
+        self.assertLess(boot.index('plat_thread_join(warm)'), boot.index('held = plat_now_ms() - held'))
+        self.assertLess(boot.index('held = plat_now_ms() - held'), boot.index('vk_dump_init(1)'))
+        self.assertLess(boot.index('vk_dump_init(1)'), boot.index('kern_run_on_guest_main('))
+        replay = (ROOT / 'runtime' / 'vk_exec.c').read_text()
+        self.assertIn('vk_dump_init(0)', replay)
         present = dump.index('static void rt03_timing_complete(')
+        timing_start = dump.index('    if (rt05_burst || (rt03_capture && cfg_get("TOTK_RT03_TIMING")', init)
+        timing_end = dump.index('    const char *lf =', timing_start)
+        arm_timing = 'static void arm_timing(void) {\n' + dump[timing_start:timing_end] + '}\n'
         declarations = """
 #include <assert.h>
 #include <stdint.h>
@@ -275,7 +286,20 @@ static uint64_t dump_frame = 12, log_from;
 static int64_t geometry_world_us = 6000000, rt04_times[8];
 static unsigned rt04_step, rt04_steps;
 static uint64_t rt04_previous_fence, issued, done;
-static int vk_rt04_tracking, resets;
+static int vk_rt04_tracking, resets, rt05_burst, vk_rt05_shadows, mode;
+static int rt05_mode(void) { return mode; }
+#include <string.h>
+static const char *request;
+static struct { const char *gpu; } config;
+#define rt_config() (&config)
+static int routed, device_starts, boot_setup, fail_arena, fail_sun, releases;
+static uint64_t plat_now_ms(void) { return 0; }
+static int vk_init(void) { device_starts++; return 1; }
+#define cfg_get(name) (strcmp((name), "TOTK_DUMP_RT05") ? "1" : request)
+#define cfg_bool(name) 1
+static int vk_sync_fence_wait(uint64_t value, uint64_t timeout) {
+    assert(value == issued && timeout == UINT64_MAX); done = value; return 1;
+}
 static struct {int valid;} rt03_frame, rt03_light;
 static int geometry_started, finished, seq, vk_dump_armed, supported, allocations, drains;
 static int rec_lock, img_lock;
@@ -285,10 +309,11 @@ static const char dir[] = "build/rt02";
 static FILE *images_f, *bufs_f, *passes_f;
 static struct { uint64_t frames; } gfx_counters = {11};
 static int vk_scene_capture_supported(void) { return supported; }
-static int vk_scene_capture_allocate(int storage) { (void)storage; allocations++; return 1; }
+static int vk_scene_capture_allocate(int storage) { (void)storage; assert(!rt05_burst || boot_setup); allocations++; return !fail_arena; }
 static int vk_sun_shadow_mode_prepare(void) { return 1; }
-static int vk_sun_shadow_prepare(void) { return 1; }
-static void vk_sun_shadow_release(void) {}
+static int sun_prepares;
+static int vk_sun_shadow_prepare(void) { assert(!rt05_burst || boot_setup); sun_prepares++; return !fail_sun; }
+static void vk_sun_shadow_release(void) { releases++; }
 static void vk_sun_shadow_save_mode(const char *out) { (void)out; }
 static uint64_t vk_sync_issued(void) { return issued; }
 static uint64_t vk_sync_fence_done(void) { return done; }
@@ -297,7 +322,8 @@ static void vk_completion_add(uint64_t fence, void (*complete)(void *), void *ar
     (void)fence; complete(arg);
 }
 static void rt_log(const char *message, ...) { (void)message; }
-static int64_t frame_step_world_us(void) { return geometry_world_us; }
+static int64_t mock_world = -1;
+static int64_t frame_step_world_us(void) { return mock_world < 0 ? geometry_world_us : mock_world; }
 static void plat_mutex_lock(int *lock) { (void)lock; }
 static void plat_mutex_unlock(int *lock) { (void)lock; }
 static void vk_sync_finish(void) { drains++; }
@@ -345,6 +371,78 @@ int main(void) {
     done = 42;
     vk_dump_present(13);
     assert(vk_dump_armed && dump_frame == 14 && resets == 1 && drains == 1);
+
+    route(1); // No RT05 request on a normal boot.
+    assert(!device_starts && !routed);
+    route(0);
+    assert(routed == 1);
+    request = "26000";
+    route(0); route(1); // Disabled shadows allocate nothing.
+    assert(routed == 1 && !device_starts);
+    mode = 1;
+    config.gpu = "null";
+    route(1);
+    assert(routed == 1 && !device_starts);
+    config.gpu = NULL;
+    route(1);
+    assert(routed == 2 && device_starts == 1);
+    rt05_burst = rt03_shadows = 1;
+    request = NULL; // The submit path cannot reinitialize a boot capture.
+    route(0);
+    assert(routed == 2);
+
+    vk_rt03_timing = 0;
+    boot_setup = 1;
+    fail_sun = 1;
+    arm_timing();
+    fail_sun = 0; fail_arena = 1;
+    arm_timing();
+    assert(!vk_rt03_timing && releases == 2);
+    fail_arena = 0;
+    int before = allocations, previous_sun = sun_prepares;
+    arm_timing();
+    assert(vk_rt03_timing && sun_prepares == previous_sun + 1 && allocations == before + 1);
+    boot_setup = 0;
+    dump_frame = UINT64_MAX;
+    geometry_world_us = 26000000;
+    mock_world = 1000000;
+    vk_dump_present(32);
+    assert(!vk_rt03_warm); // A scheduled RT05 capture must leave unrelated loading draws alone.
+    mock_world = 24000000;
+    vk_dump_present(64);
+    assert(vk_rt03_warm);
+    vk_dump_present(65);
+    assert(!vk_rt03_warm);
+    mock_world = 25950000;
+    vk_dump_present(96);
+    assert(!vk_rt03_warm);
+    mock_world = -1;
+    vk_dump_geometry_prepare();
+    assert(allocations == before + 1 && sun_prepares == previous_sun + 1);
+    dump_frame = 14;
+    vk_rt04_tracking = 0;
+    rt04_steps = 16;
+    rt04_step = geometry_started = 0;
+    gfx_counters.frames = 13;
+    mode = 0; // Switch off inside a previously scheduled burst.
+    vk_dump_geometry_prepare();
+    assert(!vk_rt05_shadows && geometry_started == -1 && !vk_dump_geometry_active());
+    vk_dump_present(14);
+    assert(vk_dump_armed && dump_frame == 15 && rt04_step == 1 && resets == 2);
+    gfx_counters.frames++;
+    supported = 0; // Scene upscaling or frame generation switched on.
+    mode = 1;
+    vk_dump_geometry_prepare();
+    assert(geometry_started == -1 && !vk_dump_geometry_active());
+    vk_dump_present(15);
+    gfx_counters.frames++;
+    supported = 1;
+    vk_dump_geometry_prepare();
+    assert(vk_rt05_shadows == 1 && vk_dump_geometry_active() && rt04_step == 2);
+    assert(sun_prepares == previous_sun + 1 && allocations == before + 1);
+    vk_dump_present(16);
+    assert(dump_frame == 17 && geometry_started == 0 && rt04_step == 3);
+
     return 0;
 }
 """
@@ -353,7 +451,7 @@ int main(void) {
         with tempfile.TemporaryDirectory(dir=under) as directory:
             source = Path(directory) / 'settings.c'
             binary = Path(directory) / 'settings.exe'
-            source.write_text(declarations + dump[start:end] + dump[times:init] + dump[present:] + checks)
+            source.write_text(declarations + dump[start:end] + dump[times:init] + guard + arm_timing + dump[present:] + checks)
             subprocess.run([clang, '-std=c11', '-Wall', '-Wextra', '-Werror', str(source), '-o', str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
 

@@ -152,7 +152,7 @@ def verify_current_bindings(folder):
     fixture = '''
 #include <stdint.h>
 typedef uint64_t VkImageView;
-typedef struct ViewNode {struct ViewNode *next; VkImageView view;} ViewNode;
+typedef struct ViewNode {struct ViewNode *next; VkImageView view; struct {uint32_t swz;} k;} ViewNode;
 typedef struct {int gone, gpu_owned;} VkTexImage;
 typedef struct {
     uint64_t buffer, offset, size;
@@ -180,8 +180,10 @@ static void vk_texture_debug(const VkTexImage *t, uint32_t *n, int *changed, int
 }
 ''' + source[begin:end] + source[joints_begin:joints_end] + binding[view_begin:view_end] + '''
 int main(void) {
-    ViewNode original = {0, 10}, other = {0, 20};
-    if (!view_belongs_to_image(&original, 10) || view_belongs_to_image(&other, 10)) return 9;
+    ViewNode original = {.view=10, .k={0x01020202}}, other = {.view=20, .k={0x01010101}};
+    uint32_t mapping = 0;
+    if (!view_belongs_to_image(&original, 10, &mapping) || mapping != 0x01020202 ||
+        view_belongs_to_image(&other, 10, &mapping)) return 9;
     VkSceneVertexInput camera = {1, 256, 128, 6, 4}, cascade = camera;
     if (!same_joint_input(&camera, &cascade)) return 7;
     cascade.offset += 32;

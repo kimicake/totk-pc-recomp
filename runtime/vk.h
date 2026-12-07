@@ -31,6 +31,7 @@ typedef struct VkCtx {
     VkDebugUtilsMessengerEXT messenger;
     volatile int32_t validation_errors;        // errors seen by the messenger (TOTK_VK_VALIDATION=1)
     int validation;                         // layer active
+    int has_fragment_stores;                // fragmentStoresAndAtomics enabled
     int has_custom_border_color, has_eds, has_eds2, has_eds3, has_vertex_input_dynamic_state,
         has_conditional_rendering, has_transform_feedback, has_provoking_vertex, has_device_fault, has_memory_budget,
         has_robustness2, has_buffer_device_address, has_fragment_shader_interlock, has_buffer_marker,
@@ -82,6 +83,7 @@ const char *vk_caps_ray_query(VkCtx *c);
 void vk_caps_init(VkCtx *c);                          // after it: pretend limits, fallbacks, the boot report
 
 VkCtx *vk_ctx(void);                        // NULL until vk_init() succeeded
+void vk_dump_init(int before_guest);   // RT05 reserves during boot; other captures initialize on first submission.
 int vk_init(void);                          // idempotent; 1 on success, 0 on failure (reason logged with rt_log)
 void vk_shutdown(void);
 int vk_selftest(void);                      // 0 on success
@@ -309,6 +311,8 @@ void vk_ahead_span(const VkMemSpan *sp, uint64_t addr, uint64_t size, int use);
     do { if (__builtin_expect(vk_ahead_on, 0)) vk_ahead_span(&(sp), (addr), (size), (use)); } while (0)
 // 1: the span is guest memory itself (no mirror, no shadow, no device memory); 2: an imported pool's VRAM mirror; else 0
 int vk_mem_span_inplace(const VkMemSpan *sp);
+// An ordered GPU write may still change these bytes before an indexed draw reads them.
+int vk_mem_gpu_write_pending(uint64_t addr, uint64_t size);
 // The write watch over the ranges: every write made so far stamped into the page generations; untracked[i] 1 where
 // range i has no write watch. Returns the newest generation.
 uint32_t vk_mem_ahead_observe(const uint64_t (*iv)[2], int n, uint8_t *untracked);
@@ -630,6 +634,7 @@ uint32_t vk_texture_epoch(void);                    // the write-watch snapshot 
 VkSampler vk_sampler_by_id(int id);                 // VK_NULL_HANDLE for an empty slot
 VkSampler vk_sampler_for(const samp_par *s);        // cached by content
 int vk_sampler_params(int id, samp_par *out);       // parameters of a sampler slot; 0 for an empty slot
+int vk_sampler_bound_params_locked(int id, VkSampler bound, samp_par *out);
 
 // 8-bit RGBA PNG with stored deflate blocks (boot.c); stops with rt_fatal when the file cannot be written.
 void rt_write_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h);

@@ -1,0 +1,153 @@
+#version 450
+// Reconstruct half-resolution sunlight before the game's depth- and normal-guided scene composite.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D raw_status;
+layout(binding = 1) uniform sampler2D linear_depth;
+layout(binding = 2) uniform sampler2D object_class;
+layout(std430, binding = 3) readonly buffer Previous { uvec4 texel[]; } previous;
+layout(std430, binding = 4) writeonly buffer Next { uvec4 texel[]; } next_history;
+layout(binding = 5, rgba8) uniform image2D corrected_light;
+layout(binding = 6, rgba8) uniform writeonly image2D filtered_status;
+layout(binding = 7, rgba8) uniform writeonly image2D debug_view;
+layout(std430, binding = 8) readonly buffer Coverage { uint words[]; } coverage;
+layout(binding = 9) uniform sampler2D device_depth;
+
+layout(push_constant) uniform Camera {
+    vec4 proj;                     // current scales, near and far
+    vec4 world_from_view[3];
+    vec4 previous_from_view[3];    // current view to previous view, including camera translation
+    vec4 previous_proj;            // previous scales, history mode, class buffer available
+} frame;
+
+vec3 position_at(ivec2 pixel, ivec2 size) {
+    float z = fma(texelFetch(linear_depth, pixel, 0).r, frame.proj.w - frame.proj.z, frame.proj.z);
+    vec2 ndc = (vec2(pixel) + .5) / vec2(size) * 2.0 - 1.0;
+    return vec3(vec2(ndc.x, -ndc.y) * z / frame.proj.xy, -z);
+}
+
+struct Surface {
+    vec3 normal;
+    float depth;
+    vec4 raw;
+    float object;
+};
+shared Surface tile[10][10];
+
+Surface read_surface(ivec2 p, ivec2 size) {
+    Surface s = Surface(vec3(0), 0, vec4(0, 1, 0, 1), -1);
+    if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, size))) return s;
+    s.raw = texelFetch(raw_status, p, 0);
+    if (s.raw.r < .99) return s;
+    ivec2 full = size * 2, pixel = p * 2 + 1;
+    vec3 c = position_at(pixel, full);
+    // RT05 raw validity covers the entire 4x4 receiver footprint, including the left and top samples.
+    vec3 dx = c - position_at(pixel - ivec2(1, 0), full);
+    vec3 dy = c - position_at(pixel - ivec2(0, 1), full);
+    vec3 n = normalize(cross(dx, dy));
+    if (dot(n, c) > 0) n = -n;
+    s.normal = vec3(dot(frame.world_from_view[0].xyz, n), dot(frame.world_from_view[1].xyz, n),
+                    dot(frame.world_from_view[2].xyz, n));
+    s.depth = -c.z;
+    if (frame.previous_proj.w > 0) s.object = texelFetch(object_class, pixel, 0).g;
+    return s;
+}
+
+bool class_is_current(ivec2 p, int width) {
+    uint unverified_depth = coverage.words[1 + p.y * width + p.x] >> 2;
+    uint receiver_depth = floatBitsToUint(texelFetch(device_depth, p, 0).r);
+    // A draw nearer than the visible depth, including a coplanar draw, can leave stale green.
+    return unverified_depth > receiver_depth + 32u;
+}
+
+bool static_footprint(ivec2 pixel, ivec2 full) {
+    // Motion from the scene camera is verified only for static terrain. A mixed footprint uses spatial filtering.
+    for (int y = -1; y <= 1; y += 2)
+        for (int x = -1; x <= 1; x += 2) {
+            ivec2 corner = clamp(pixel + ivec2(x, y), ivec2(1), full - 1);
+            if (any(notEqual(textureGather(object_class, vec2(corner) / vec2(full), 1), vec4(0))))
+                return false;
+            for (int dy = -1; dy <= 0; ++dy)
+                for (int dx = -1; dx <= 0; ++dx)
+                    if (!class_is_current(corner + ivec2(dx, dy), full.x)) return false;
+        }
+    return true;
+}
+
+void main() {
+    ivec2 size = textureSize(raw_status, 0);
+    ivec2 group = ivec2(gl_WorkGroupID.xy) * 8;
+    for (int i = int(gl_LocalInvocationIndex); i < 100; i += 64) {
+        ivec2 q = ivec2(i % 10, i / 10);
+        tile[q.y][q.x] = read_surface(group + q - 1, size);
+    }
+    barrier();
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, size))) return;
+    ivec2 cell = ivec2(gl_LocalInvocationID.xy) + 1;
+    Surface s = tile[cell.y][cell.x];
+    float value = s.raw.g, min_value = value, max_value = value;
+    float count = 1, history_weight = 0;
+    bool reference = frame.previous_proj.z < 0;
+    uvec4 history = uvec4(0);
+    if (s.depth > 0 && !reference) {
+        float sum = value, weights = 1.0;
+        float pixel_width = 2.0 * s.depth / (float(size.x) * frame.proj.x);
+        for (int y = -1; y <= 1; y++)
+            for (int x = -1; x <= 1; x++) {
+                if (x == 0 && y == 0) continue;
+                Surface q = tile[cell.y + y][cell.x + x];
+                if (q.depth <= 0 || q.object != s.object || dot(s.normal, q.normal) < .95 ||
+                    abs(q.depth - s.depth) >= max(.025, .015 * s.depth)) continue;
+                // Near blockers cast sharp edges. A distant blocker has at least the contact range of two metres.
+                float blocker = 2.0 * min(s.raw.a, q.raw.a);
+                float radius = blocker * .004653 / pixel_width;
+                float w = clamp(radius, 0, 1) * (x == 0 || y == 0 ? .25 : .125);
+                sum += w * q.raw.g;
+                weights += w;
+                min_value = min(min_value, q.raw.g);
+                max_value = max(max_value, q.raw.g);
+            }
+        value = sum / weights;
+        ivec2 pixel = p * 2 + 1;
+        if (s.object == 0 && static_footprint(pixel, size * 2)) {
+            if (frame.previous_proj.z > 0) {
+                vec4 c = vec4(position_at(pixel, size * 2), 1);
+                vec3 last = vec3(dot(frame.previous_from_view[0], c), dot(frame.previous_from_view[1], c),
+                                 dot(frame.previous_from_view[2], c));
+                if (last.z < 0) {
+                    vec2 ndc = last.xy * frame.previous_proj.xy / -last.z;
+                    vec2 uv = vec2(ndc.x, -ndc.y) * .5 + .5;
+                    // Sample centres are at 2*p+1.5 in the full-resolution image.
+                    vec2 at = uv * vec2(size);
+                    if (all(greaterThanEqual(at, vec2(.25))) && all(lessThan(at, vec2(size)))) {
+                        ivec2 q = ivec2(floor(at - .25));
+                        uvec4 old = previous.texel[q.y * size.x + q.x];
+                        float z = uintBitsToFloat(old.x);
+                        vec2 old_filter = unpackHalf2x16(old.z);
+                        vec2 old_ray = unpackHalf2x16(old.w);
+                        // One ray cannot distinguish a changed penumbra sample from a moving silhouette.
+                        // The stored distance saturates at two metres, including sharp shadows on distant receivers.
+                        bool changed_sample = (s.raw.g < .5) != (old_ray.x < .5);
+                        bool different_hit = s.raw.g < .5 && old_ray.x < .5 &&
+                            abs(s.raw.a - old_ray.y) > max(.035, .1 * s.raw.a);
+                        if (z > 0 && abs(z + last.z) < max(.02, .005 * z) &&
+                            dot(s.normal, unpackSnorm4x8(old.y).xyz) >= .95 && !different_hit && !changed_sample &&
+                            old_filter.x >= min_value && old_filter.x <= max_value) {
+                            count = min(old_filter.y + 1, 16.0);
+                            history_weight = (count - 1) / count;
+                            value = mix(value, old_filter.x, history_weight);
+                        }
+                    }
+                }
+            }
+            history = uvec4(floatBitsToUint(s.depth), packSnorm4x8(vec4(s.normal, 0)),
+                            packHalf2x16(vec2(value, count)), packHalf2x16(s.raw.ga));
+        }
+    }
+    next_history.texel[p.y * size.x + p.x] = history;
+    vec4 light = imageLoad(corrected_light, p);
+    light.a = min(s.raw.b, value);
+    imageStore(corrected_light, p, light);
+    imageStore(filtered_status, p, vec4(s.raw.r, value, s.raw.ba));
+    imageStore(debug_view, p, vec4(s.raw.g, history_weight, float(history_weight == 0), value));
+}

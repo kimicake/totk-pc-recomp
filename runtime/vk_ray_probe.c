@@ -7,10 +7,12 @@
 
 #include "cfg.h"
 #include "host.h"
+#include "input.h"
 #include "vk.h"
 #include "vk_exec.h"
 #include "sun_casters_spv.h"
 #include "sun_visibility_spv.h"
+#include "sun_reconstruct_spv.h"
 #include "platform/platform.h"
 #include "ray_query_spv.h"
 #include "ray_scene_spv.h"
@@ -389,7 +391,7 @@ typedef struct { float vertex[3][3]; } RayTriangle;
 typedef struct { float origin_min[4], direction_max[4]; } SceneRay;
 _Static_assert(sizeof(RayTriangle) == 36 && sizeof(SceneRay) == 32, "RT02 binary fixture layout");
 
-static void scene_timestamps(RayProbe *p) {
+static void scene_timestamps(RayProbe *p, unsigned count_queries) {
     VkCtx *c = p->ctx;
     uint32_t count = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(c->phys, &count, NULL);
@@ -400,7 +402,7 @@ static void scene_timestamps(RayProbe *p) {
     free(q);
     if (!bits) return;
     VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-        .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 3};
+        .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = count_queries};
     VkQueryPool pool;
     if (vkCreateQueryPool(c->device, &info, NULL, &pool) != VK_SUCCESS) return;
     p->timestamps = pool;
@@ -459,7 +461,7 @@ static int scene_prepare(RayProbe *p, SceneBuild *scene, uint32_t triangles, uin
     VkAccelerationStructureDeviceAddressInfoKHR address = {
         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, .accelerationStructure = p->blas.handle};
     scene->mesh_address = p->address(c->device, &address);
-    scene_timestamps(p);
+    scene_timestamps(p, 3);
     return scene->mesh_address != 0;
 }
 
@@ -687,9 +689,25 @@ typedef struct {
     VkPipeline pipe;
 } SunPipeline;
 
+typedef struct {
+    VkSunReceiverParams camera;
+    float eye[3];
+    VkImage target[4]; // Scene, device depth, linear depth and raster sunlight.
+    uint64_t frame, level;
+    int64_t world_us;
+    unsigned config;
+    int camera_mode;
+} SunFrame;
+
 static struct {
     RayProbe scene;
-    SunPipeline casters, visibility;
+    SunPipeline casters, visibility, reconstruction;
+    VkQueryPool coverage;
+    int coverage_pending;
+    RayBuffer history[2], contact_coverage;
+    SunFrame previous;
+    unsigned next_history;
+    int sampled;
     RayBuffer mode, cutouts, rigid_vertices;
     RayStructure rigid;
     VkAccelerationStructureGeometryKHR mesh[2], instances, rigid_mesh;
@@ -697,9 +715,9 @@ static struct {
     VkDeviceAddress rigid_address;
     uint32_t rigid_generation, probe_triangles;
     int rigid_action;
-    VkImage image[3];
-    VkImageView view[3];
-    VmaAllocation image_alloc[3];
+    VkImage image[5];
+    VkImageView view[5];
+    VmaAllocation image_alloc[5];
     VkSampler sampler;
     PFN_vkCmdPushDescriptorSetKHR push;
     int ready, mode_copied, filter_copied, dispatched;
@@ -846,10 +864,12 @@ void vk_sun_shadow_save_mode(const char *directory) {
 }
 
 int vk_sun_shadow_prepare(void) {
+    if (sunlight.ready) return 1;
     VkCtx *c = vk_ctx();
     RayProbe *p = &sunlight.scene;
     p->ctx = c;
     p->budget = 64u << 20;
+    if (vk_rt05_shadows && !c->has_fragment_stores) return 0;
     if (!vk_sun_shadow_mode_prepare()) return 0;
     VkPhysicalDeviceAccelerationStructurePropertiesKHR limit = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
@@ -937,14 +957,164 @@ int vk_sun_shadow_prepare(void) {
         !sun_pipeline(&sunlight.casters, caster_types, 4, sizeof(SunCasterDispatch), sun_casters_spv, sizeof sun_casters_spv) ||
         !sun_pipeline(&sunlight.visibility, vis_types, 10, sizeof(VkSunReceiverParams), sun_visibility_spv, sizeof sun_visibility_spv))
         return 0;
-    scene_timestamps(p);
+    if (vk_rt05_shadows) {
+        const VkDescriptorType filter_types[] = {
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER};
+        for (unsigned i = 0; i < 2; i++)
+            CHECK(ray_buffer(p, &sunlight.history[i], SUN_WIDTH * SUN_HEIGHT * 16u, storage, 0, 0));
+        if (!sun_image(c, 3) || !sun_image(c, 4) ||
+            !sun_pipeline(&sunlight.reconstruction, filter_types, 10, 128, sun_reconstruct_spv, sizeof sun_reconstruct_spv))
+            return 0;
+        VkQueryPoolCreateInfo query = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = 1};
+        CREATE(sunlight.coverage, vkCreateQueryPool(c->device, &query, NULL, &sunlight.coverage));
+        CHECK(ray_buffer(p, &sunlight.contact_coverage,
+                         (1u + VK_RT05_COVERAGE_WIDTH * VK_RT05_COVERAGE_HEIGHT) * sizeof(uint32_t),
+                         VK_BUFFER_USAGE_TRANSFER_DST_BIT | storage, 0, 0));
+        rt_log("rt05: directional history %u bytes", SUN_WIDTH * SUN_HEIGHT * 32u);
+    }
+    scene_timestamps(p, vk_rt05_shadows ? 4 : 3);
     return sunlight.ready = 1;
+}
+
+typedef struct {
+    float projection[4], world_from_view[3][4], previous_from_view[3][4], previous_projection[4];
+} SunReprojection;
+_Static_assert(sizeof(SunReprojection) == 128, "sun reconstruction push constants");
+
+static SunReprojection sun_reprojection(const SunFrame *prev, const SunFrame *now, int sampled) {
+    SunReprojection motion = {0};
+    memcpy(motion.projection, now->camera.projection, sizeof motion.projection);
+    memcpy(motion.world_from_view, now->camera.world_from_view, sizeof motion.world_from_view);
+    memcpy(motion.previous_projection, prev->camera.projection, 2 * sizeof(float));
+    // Reproject relative to the eye. Both cameras have a centered projection and zero scene jitter.
+    float delta[3], distance2 = 0, alignment = 0, light_alignment = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        delta[i] = now->eye[i] - prev->eye[i];
+        distance2 += delta[i] * delta[i];
+        float sun = 0, previous_sun = 0;
+        for (unsigned j = 0; j < 3; ++j) {
+            alignment += prev->camera.world_from_view[i][j] * now->camera.world_from_view[i][j];
+            sun += now->camera.world_from_view[i][j] * now->camera.sun[j];
+            previous_sun += prev->camera.world_from_view[i][j] * prev->camera.sun[j];
+        }
+        light_alignment += sun * previous_sun;
+    }
+    for (unsigned row = 0; row < 3; ++row) {
+        for (unsigned k = 0; k < 3; ++k) {
+            float axis = prev->camera.world_from_view[k][row];
+            for (unsigned col = 0; col < 3; ++col)
+                motion.previous_from_view[row][col] += axis * now->camera.world_from_view[k][col];
+            motion.previous_from_view[row][3] += axis * delta[k];
+        }
+    }
+    // The game varies the near plane during a pan. Both stored and predicted depth are already in metres.
+    int same_fov = fabsf(prev->camera.projection[0] - motion.projection[0]) < 1e-5f * motion.projection[0] &&
+                   fabsf(prev->camera.projection[1] - motion.projection[1]) < 1e-5f * motion.projection[1];
+    // The relative rotation's trace is 1 + 2*cos(angle), including roll.
+    motion.previous_projection[2] = sampled && now->camera_mode != INPUT_CAM_UNCLASSIFIED &&
+        now->camera_mode == prev->camera_mode && now->level && now->level == prev->level &&
+        now->frame == prev->frame + 1 && !memcmp(now->target, prev->target, sizeof now->target) &&
+        now->config == prev->config && now->world_us >= prev->world_us && now->world_us - prev->world_us <= 250000 &&
+        distance2 <= 100.f && alignment >= 2.64f && light_alignment >= .9998f && same_fov;
+    return motion;
+}
+
+static void sun_reconstruct(RayProbe *p, const SunFrame *now, const VkDescriptorImageInfo *device_view,
+                            const VkDescriptorImageInfo *linear_view, VkImageView classes) {
+    SunReprojection motion = sun_reprojection(&sunlight.previous, now, sunlight.sampled);
+    int continuous = motion.previous_projection[2] != 0;
+    if (vk_rt05_shadows == 2) motion.previous_projection[2] = -1.f;
+    motion.previous_projection[3] = classes != VK_NULL_HANDLE;
+
+    const VkDescriptorImageInfo images[] = {
+        {sunlight.sampler, sunlight.view[3], VK_IMAGE_LAYOUT_GENERAL}, *linear_view,
+        {sunlight.sampler, classes ? classes : linear_view->imageView, VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, sunlight.view[0], VK_IMAGE_LAYOUT_GENERAL}, {VK_NULL_HANDLE, sunlight.view[1], VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, sunlight.view[4], VK_IMAGE_LAYOUT_GENERAL}};
+    VkDescriptorBufferInfo history[] = {{sunlight.history[sunlight.next_history ^ 1].handle, 0, VK_WHOLE_SIZE},
+                                        {sunlight.history[sunlight.next_history].handle, 0, VK_WHOLE_SIZE}};
+    VkDescriptorBufferInfo mask = vk_sun_composite_mask();
+    VkWriteDescriptorSet writes[10];
+    for (unsigned i = 0; i < 10; ++i) {
+        writes[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = i,
+            .descriptorCount = 1};
+        if (i == 3 || i == 4) {
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[i].pBufferInfo = &history[i - 3];
+        } else if (i == 8) {
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[i].pBufferInfo = &mask;
+        } else if (i == 9) {
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[i].pImageInfo = device_view;
+        } else {
+            writes[i].descriptorType = i < 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            writes[i].pImageInfo = &images[i < 3 ? i : i - 2];
+        }
+    }
+    ray_barrier(p->cb, COMPUTE | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                COMPUTE, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    vkCmdBindPipeline(p->cb, VK_PIPELINE_BIND_POINT_COMPUTE, sunlight.reconstruction.pipe);
+    sunlight.push(p->cb, VK_PIPELINE_BIND_POINT_COMPUTE, sunlight.reconstruction.layout, 0, 10, writes);
+    vkCmdPushConstants(p->cb, sunlight.reconstruction.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof motion, &motion);
+    vkCmdDispatch(p->cb, SUN_WIDTH / 8, SUN_HEIGHT / 8, 1);
+    rt_log("rt05: frame %llu world %lld us, %s, class %u, history %s", (unsigned long long)now->frame,
+           (long long)now->world_us, vk_rt05_shadows == 2 ? "64 spp" : "1 spp", classes != VK_NULL_HANDLE,
+           continuous ? "continuous" : "reset");
+    if (vk_rt05_debug) rt_log("rt05: camera context %d, level %#llx, configuration %u", now->camera_mode,
+                             (unsigned long long)now->level, now->config);
+    sunlight.previous = *now;
+    sunlight.sampled = 0;
+    sunlight.next_history ^= 1;
+}
+
+int vk_sun_composite_ready(const VkExec *ex) {
+    // History and contact shading must use the same direct-light draw.
+    return sunlight.coverage && !sunlight.coverage_pending && !ex->oq_counting && ex->oq_open < 0;
+}
+
+VkQueryPool vk_sun_composite_query(void) {
+    sunlight.coverage_pending = 1;
+    return sunlight.coverage;
+}
+
+VkDescriptorBufferInfo vk_sun_composite_mask(void) {
+    return (VkDescriptorBufferInfo){sunlight.contact_coverage.handle, 0,
+        (1u + VK_RT05_COVERAGE_WIDTH * VK_RT05_COVERAGE_HEIGHT) * sizeof(uint32_t)};
+}
+
+int vk_sun_contact_coverage(VkRt03Contact *contact) {
+    if (!sunlight.coverage_pending || !sunlight.contact_coverage.handle) return 0;
+    contact->coverage = vk_sun_composite_mask();
+    return 1;
+}
+
+static void sun_composite_results(VkDevice device) {
+    uint64_t samples = 0;
+    sunlight.sampled = 0;
+    if (sunlight.coverage_pending) {
+        if (vkGetQueryPoolResults(device, sunlight.coverage, 0, 1, sizeof samples, &samples, sizeof samples,
+                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+            sunlight.sampled = samples != 0;
+        rt_log("rt05: frame %llu GPU coverage %u of 1 composites",
+               (unsigned long long)sunlight.previous.frame, (unsigned)sunlight.sampled);
+    }
+    sunlight.coverage_pending = 0;
+}
+
+VkImage vk_sun_debug_image(void) {
+    return sunlight.dispatched ? sunlight.image[4] : VK_NULL_HANDLE;
 }
 
 VkImageView vk_sun_shadow_record(VkExec *ex, const VkSunCaster *caster, uint32_t draws, uint32_t triangles,
                                 uint32_t opaque, const VkDescriptorImageInfo *opacity, const VkSunRigid *rigid,
                                 VkBuffer feedback, VkDeviceSize feedback_bytes, const float eye[4], const VkSunReceiverParams *params,
-                                const VkTexImage *device, const VkTexImage *linear, const VkTexImage *light) {
+                                const VkTexImage *device, const VkTexImage *linear, const VkTexImage *light, VkImageView classes, VkImage scene_image) {
     RayProbe *p = &sunlight.scene;
     if (!sunlight.ready || !sunlight.mode_copied || sunlight.dispatched || !draws || draws > VK_SUN_MAX_DRAWS ||
         !opaque || triangles > VK_SUN_MAX_TRIANGLES || opaque > triangles ||
@@ -977,10 +1147,21 @@ VkImageView vk_sun_shadow_record(VkExec *ex, const VkSunCaster *caster, uint32_t
     for (unsigned i = 0; i < targets; i++)
         images[3 + i] = (VkDescriptorImageInfo){VK_NULL_HANDLE, sunlight.view[i], VK_IMAGE_LAYOUT_GENERAL};
 
+    int reconstruct = sunlight.reconstruction.pipe != VK_NULL_HANDLE;
+    if (reconstruct) images[4].imageView = sunlight.view[3]; // Keep raw samples separate from the filtered contact status.
     p->cb = ex->cb;
     rec_drain();
+    if (reconstruct) vkCmdResetQueryPool(p->cb, sunlight.coverage, 0, 1);
+    if (reconstruct && !vk_dump_rt05_class_mask_ready(ex)) {
+        VkDescriptorBufferInfo mask = vk_sun_composite_mask();
+        vkCmdFillBuffer(p->cb, mask.buffer, sizeof(uint32_t), mask.range - sizeof(uint32_t), VK_RT05_EMPTY_COVERAGE);
+        vkCmdFillBuffer(p->cb, mask.buffer, 0, sizeof(uint32_t), 1);
+        ray_barrier(p->cb, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | COMPUTE,
+                    VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    }
     if (p->timestamps) {
-        vkCmdResetQueryPool(p->cb, p->timestamps, 0, 3);
+        vkCmdResetQueryPool(p->cb, p->timestamps, 0, reconstruct ? 4 : 3);
         vkCmdWriteTimestamp2(p->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, p->timestamps, 0);
     }
     ray_barrier(p->cb, VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT | VK_PIPELINE_STAGE_2_HOST_BIT | COMPUTE,
@@ -1033,14 +1214,15 @@ VkImageView vk_sun_shadow_record(VkExec *ex, const VkSunCaster *caster, uint32_t
     ray_build(p, &sunlight.tlas, rigid ? 2 : 1);
 
     if (p->timestamps) vkCmdWriteTimestamp2(p->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, p->timestamps, 1);
-    VkImageMemoryBarrier2 barriers[3];
-    for (unsigned i = 0; i < targets; i++)
+    VkImageMemoryBarrier2 barriers[5];
+    unsigned initialized = reconstruct ? 5 : targets;
+    for (unsigned i = 0; i < initialized; i++)
         barriers[i] = (VkImageMemoryBarrier2){.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
         .dstStageMask = COMPUTE, .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .image = sunlight.image[i], .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    VkDependencyInfo ready = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = targets,
+    VkDependencyInfo ready = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = initialized,
                               .pImageMemoryBarriers = barriers};
     vkCmdPipelineBarrier2(p->cb, &ready);
     ray_barrier(p->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, COMPUTE,
@@ -1069,13 +1251,21 @@ VkImageView vk_sun_shadow_record(VkExec *ex, const VkSunCaster *caster, uint32_t
     vkCmdPushConstants(p->cb, sunlight.visibility.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof *params, params);
     vkCmdDispatch(p->cb, SUN_WIDTH / 8, SUN_HEIGHT / 8, 1);
     if (p->timestamps) vkCmdWriteTimestamp2(p->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, p->timestamps, 2);
+    if (reconstruct) {
+        SunFrame now = {.camera = *params, .eye = {eye[0], eye[1], eye[2]},
+            .target = {scene_image, device->image, linear->image, light->image},
+            .frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1, .level = frame_step_scene(),
+            .world_us = frame_step_world_us(), .config = cfg_version(), .camera_mode = input_camera_context()};
+        sun_reconstruct(p, &now, &images[0], &images[1], classes);
+        if (p->timestamps) vkCmdWriteTimestamp2(p->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, p->timestamps, 3);
+    }
     ray_barrier(p->cb, COMPUTE, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
     unsigned probe_triangles = (params->debug & VK_SUN_DEBUG_MOTION) ? triangles : 0;
     if (rigid || probe_triangles)
         ray_barrier(p->cb, COMPUTE, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                     VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
-    ex->recorded += 15 + (rigid ? 5 + (action == 1) : 0);
+    ex->recorded += 15 + (reconstruct ? 6 : 0) + (rigid ? 5 + (action == 1) : 0);
     vk_exec_draw_new_cb(ex);
     sunlight.dispatched = 1;
     sunlight.probe_triangles = probe_triangles;
@@ -1103,12 +1293,16 @@ int vk_sun_shadow_reset(void) {
     RayProbe *p = &sunlight.scene;
     if (!p->ctx) return 0;
     VkDevice d = p->ctx->device;
-    uint64_t tick[3];
+    sun_composite_results(d);
+    uint64_t tick[4];
+    unsigned count = sunlight.reconstruction.pipe ? 4 : 3;
     if (sunlight.dispatched && p->timestamps &&
-        vkGetQueryPoolResults(d, p->timestamps, 0, 3, sizeof tick, tick, sizeof *tick, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        vkGetQueryPoolResults(d, p->timestamps, 0, count, sizeof tick, tick, sizeof *tick, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
         double to_ms = p->ctx->props.limits.timestampPeriod / 1e6;
         rt_log("rt03: GPU geometry decode and build %.3f ms, sun trace %.3f ms",
                ((tick[1] - tick[0]) & p->timestamp_mask) * to_ms, ((tick[2] - tick[1]) & p->timestamp_mask) * to_ms);
+        if (count == 4)
+            rt_log("rt05: GPU filter %.3f ms", ((tick[3] - tick[2]) & p->timestamp_mask) * to_ms);
     }
     int current = 0;
     if (sunlight.rigid_action) {
@@ -1131,13 +1325,18 @@ void vk_sun_shadow_release(void) {
     if (!p->ctx) return;
     VkDevice d = p->ctx->device;
     vk_sun_shadow_reset();
-    for (unsigned i = 0; i < 3; i++) {
+    for (unsigned i = 0; i < 5; i++) {
         vkDestroyImageView(d, sunlight.view[i], NULL);
         if (sunlight.image[i]) vmaDestroyImage(p->ctx->vma, sunlight.image[i], sunlight.image_alloc[i]);
     }
     vkDestroySampler(d, sunlight.sampler, NULL);
-    const SunPipeline *pipes[] = {&sunlight.visibility, &sunlight.casters};
-    for (unsigned i = 0; i < 2; i++) {
+    vkDestroyQueryPool(d, sunlight.coverage, NULL);
+    if (sunlight.contact_coverage.handle)
+        vmaDestroyBuffer(p->ctx->vma, sunlight.contact_coverage.handle, sunlight.contact_coverage.allocation);
+    for (unsigned i = 0; i < 2; ++i)
+        if (sunlight.history[i].handle) vmaDestroyBuffer(p->ctx->vma, sunlight.history[i].handle, sunlight.history[i].allocation);
+    const SunPipeline *pipes[] = {&sunlight.visibility, &sunlight.casters, &sunlight.reconstruction};
+    for (unsigned i = 0; i < 3; i++) {
         vkDestroyPipeline(d, pipes[i]->pipe, NULL);
         vkDestroyPipelineLayout(d, pipes[i]->layout, NULL);
         vkDestroyDescriptorSetLayout(d, pipes[i]->set, NULL);

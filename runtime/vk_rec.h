@@ -84,6 +84,8 @@ void rec_pass_mark(VkCommandBuffer cb, uint32_t id, int end);
     X(CopyBuffer, (VkCommandBuffer cb, VkBuffer s, VkBuffer d, uint32_t n, const VkBufferCopy *r), (cb, s, d, n, r))     \
     X(CopyBufferToImage, (VkCommandBuffer cb, VkBuffer s, VkImage d, VkImageLayout dl, uint32_t n,                       \
                           const VkBufferImageCopy *r), (cb, s, d, dl, n, r))                                             \
+    X(CopyQueryPoolResults, (VkCommandBuffer cb, VkQueryPool p, uint32_t f, uint32_t n, VkBuffer b,                    \
+                            VkDeviceSize o, VkDeviceSize s, VkQueryResultFlags flags), (cb, p, f, n, b, o, s, flags))  \
     X(CopyImage, (VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t n,              \
                   const VkImageCopy *r), (cb, s, sl, d, dl, n, r))                                                       \
     X(CopyImageToBuffer, (VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkBuffer d, uint32_t n,                       \
@@ -142,6 +144,7 @@ REC_CMDS(REC_DECL)
 #define vkCmdClearColorImage rc_vkCmdClearColorImage
 #define vkCmdClearDepthStencilImage rc_vkCmdClearDepthStencilImage
 #define vkCmdCopyBuffer rc_vkCmdCopyBuffer
+#define vkCmdCopyQueryPoolResults rc_vkCmdCopyQueryPoolResults
 #define vkCmdCopyBufferToImage rc_vkCmdCopyBufferToImage
 #define vkCmdCopyImage rc_vkCmdCopyImage
 #define vkCmdCopyImageToBuffer rc_vkCmdCopyImageToBuffer

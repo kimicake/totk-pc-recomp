@@ -58,10 +58,11 @@ int vk_contact_strength(void) {
     return C.strength;
 }
 
-enum { FILTER_BINDING = 8, CAMERA_BINDING, CONTACT_BINDINGS };
+enum { FILTER_BINDING = 8, CAMERA_BINDING, COVERAGE_BINDING, CONTACT_BINDINGS };
 
 static VkDescriptorType contact_binding_type(unsigned binding) {
     if (binding == 1) return VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    if (binding == COVERAGE_BINDING) return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     if (binding >= FILTER_BINDING) return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     return VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 }
@@ -206,7 +207,8 @@ void vk_contact_exec(VkExec *ex, const VkExecJob *j) {
     pcv[13] = sun ? 1.0f : 0.0f;
     VkRt03Contact filter = {0};
     VkImageView ray = vk_rt03_ready && sun ? vk_rt03_contact(ex, j, &filter) : VK_NULL_HANDLE;
-    pcv[14] = ray ? 1.0f : 0.0f;
+    int coverage = ray && filter.coverage.buffer;
+    pcv[14] = ray ? (coverage ? 2.0f : 1.0f) : 0.0f;
     if (ray && !C.debug) rt_log("rt03: contact march matches the composite's filtered blocker coverage");
     if (!C.logged) {
         C.logged = 1;
@@ -224,10 +226,11 @@ void vk_contact_exec(VkExec *ex, const VkExecJob *j) {
             .descriptorCount = 1, .descriptorType = contact_binding_type(i), .pImageInfo = &images[i]};
     }
     VkDescriptorBufferInfo zero = vk_exec_zero_uniform(20 * 16);
-    VkDescriptorBufferInfo uniforms[] = {ray ? filter.lighting : zero, ray ? filter.camera : zero};
+    VkDescriptorBufferInfo uniforms[] = {ray ? filter.lighting : zero, ray ? filter.camera : zero,
+                                         coverage ? filter.coverage : zero};
     for (unsigned i = FILTER_BINDING; i < CONTACT_BINDINGS; i++)
         w[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = i,
-            .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &uniforms[i - FILTER_BINDING]};
+            .descriptorCount = 1, .descriptorType = contact_binding_type(i), .pBufferInfo = &uniforms[i - FILTER_BINDING]};
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, C.pipe);
     rec_push(C.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, C.layout, 0, CONTACT_BINDINGS, w);
     vkCmdPushConstants(cb, C.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pcv, pcv);

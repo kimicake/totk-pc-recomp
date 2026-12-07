@@ -50,6 +50,9 @@ static int64_t geometry_world_us;
 static int rt03_capture, rt03_shadows;
 int vk_rt03_ready, vk_rt03_timing, vk_rt03_warm;
 int vk_rt04_capture, vk_rt04_tracking;
+int vk_rt05_shadows, vk_rt05_debug;
+static int rt05_burst;
+#define RT05_FRAMES 16
 unsigned vk_rt04_probe_indices;
 static int64_t rt04_times[8];
 static unsigned rt04_steps, rt04_step;
@@ -194,7 +197,7 @@ typedef struct {
     const Fmt *f;
     uint32_t w, h, d;   // d: 3D slices, laid side by side in the PNG
     char name[160];
-    int raw;
+    int raw, raw_only;
 } Job;
 
 // Distinct raw texel values among rows [y0, y1) of every slice.
@@ -294,7 +297,7 @@ static void job_done(void *arg) {
             fclose(f);
         }
     }
-    write_images(j);
+    if (!j->raw_only) write_images(j);
     vmaDestroyBuffer(vma, j->buf, j->alloc);
     plat_add64(&inflight, -(int64_t)j->bytes);
     free(j);
@@ -331,11 +334,12 @@ static const char *copy_region(VkExec *ex, VkImage image, VkFormat vf, VkImageAs
     }
     j->map = info.pMappedData, j->bytes = bytes, j->f = f, j->w = w, j->h = h, j->d = d;
     // A completion job can outlive the replay frame that queued it.
-    j->raw = vk_dump_geometry_active() && d == 1 &&
+    j->raw_only = vk_rt05_debug && !strncmp(name, "rt05-", 5);
+    j->raw = j->raw_only || (vk_dump_geometry_active() && d == 1 &&
              (((f->vk == VK_FORMAT_D32_SFLOAT || f->vk == VK_FORMAT_R32_SFLOAT) && w == 1600 && h == 896) ||
               (rt03_shadows && (!strcmp(name, "rt03-raster-light") || !strcmp(name, "rt03-corrected-light") ||
                                !strcmp(name, "rt03-ray-status") || !strcmp(name, "rt03-light-material") ||
-                               !strncmp(name, "rt03-filter-", 12) || !strcmp(name, "rt04-cutout-status"))));
+                               !strncmp(name, "rt03-filter-", 12) || !strcmp(name, "rt04-cutout-status")))));
     snprintf(j->name, sizeof j->name, "%s", name);
     VkMemoryBarrier2 pre = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                             .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -468,6 +472,11 @@ static void buf_snap(VkExec *ex, int pass) {
     vk_completion_add(ex->fence, buf_done, j);
 }
 
+static int rt05_mode(void) {
+    const char *value = cfg_get("TOTK_RT05_SHADOWS");
+    return value && !strcmp(value, "2") ? 2 : value && !strcmp(value, "1");
+}
+
 static int active(void) {
     uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
     return !finished && geometry_started >= 0 && (f == dump_frame || (log_from && f >= log_from && f < dump_frame));
@@ -477,12 +486,19 @@ static uint64_t frame_now(void) { return __atomic_load_n(&gfx_counters.frames, _
 void vk_dump_geometry_prepare(void) {
     if (geometry_started || !geometry_world_us || frame_now() != dump_frame) return;
     // Frame generation can be enabled after arming the capture.
+    if (rt05_burst) {
+        vk_rt05_shadows = rt05_mode();
+        if (!vk_rt05_shadows || frame_step_world_us() <= 0) {
+            geometry_started = -1;
+            return;
+        }
+    }
     if (!vk_scene_capture_supported()) {
         geometry_started = -1;
         rt_log("rt02 capture: replay settings changed before the capture frame");
         return;
     }
-    geometry_started = vk_scene_capture_allocate(rt03_shadows) ? 1 : -1;
+    geometry_started = (rt05_burst || vk_scene_capture_allocate(rt03_shadows)) ? 1 : -1;
     if (geometry_started == 1 && rt03_capture && !vk_rt03_timing && !vk_sun_shadow_mode_prepare()) {
         rt_log("rt03: could not reserve the lighting mode capture");
         rt03_capture = rt03_shadows = 0;
@@ -493,6 +509,10 @@ void vk_dump_geometry_prepare(void) {
         rt03_shadows = 0;
     }
     if (geometry_started < 0) rt_log("rt02 capture: buffer allocation failed");
+}
+
+int vk_dump_rt05_pending(void) {
+    return rt05_burst && vk_rt03_timing;
 }
 
 int vk_dump_geometry_active(void) {
@@ -537,6 +557,236 @@ static uint64_t shader_hash(const GfxShader *s) {
     }
     if (n < 1024) tab[n].s = s, tab[n].h = h, n++;
     return h;
+}
+
+// This translated direct-light shader runs depth tests early and has a single return with no discard.
+#define RT05_COMPOSITE_FS 0xf56c3234f86cdd83ull
+#define RT05_NATIVE_CLASS_ZERO_FS 0x4ce3ef553340e9d5ull
+#define RT05_CLASS_MODULATION_FS 0x3e4a8f8563a07311ull
+
+enum { RT05_COVERAGE_SPARE_WORDS = 192 };
+
+// Zero rejects the input. SIZE_MAX rejects a rewrite that exceeded the scratch buffer.
+static size_t rt05_coverage_spirv(const uint32_t *source, size_t words, uint32_t *out, size_t capacity,
+                                 unsigned coverage_kind) {
+    enum {
+        ENTRY_POINT = 15, EXECUTION_MODE = 16, TYPE_BOOL = 20, TYPE_INT = 21, TYPE_ARRAY = 29, TYPE_STRUCT = 30, TYPE_POINTER = 32,
+        CONSTANT = 43, FUNCTION = 54, FUNCTION_END = 56, VARIABLE = 59, LOAD = 61, ACCESS_CHAIN = 65,
+        DECORATE = 71, MEMBER_DECORATE = 72, EXTRACT = 81, CONVERT_F_TO_U = 109, BITCAST = 124,
+        ADD = 128, MULTIPLY = 132, SELECT = 169, NOT_EQUAL = 171, UGREATER = 172,
+        SHIFT_LEFT = 196, ATOMIC_UMIN = 237, ATOMIC_OR = 241,
+        SELECTION_MERGE = 247,
+        LABEL = 248, BRANCH = 249, BRANCH_CONDITIONAL = 250, RETURN = 253
+    };
+    enum { UINT = 1, FLOAT = 4, VEC4 = 5, INPUT_VEC4 = 53 };
+    uint32_t bool_type = coverage_kind == VK_RT05_COVERED ? 106 : 96;
+    enum {
+        FRAG_COORD, MASK_ARRAY, MASK_BLOCK, MASK_PTR, WORD_PTR, MASK, ZERO, ONE, MARK, WIDTH, TWO, ONE_FLOAT_BITS,
+        HEADER_PTR, HEADER, ENABLED, SET_PIXEL, FINISH, COORD, FLOAT_X, FLOAT_Y,
+        X, Y, ROW, PIXEL, WORD, PIXEL_PTR, FLOAT_Z, DEPTH_BITS, DEPTH_KEY, OUTSIDE,
+        CLASS_KEY, PREVIOUS, ADDED_IDS
+    };
+    enum { INPUT = 1, STORAGE_BUFFER = 12, BLOCK = 2, ARRAY_STRIDE = 6, BUILTIN = 11,
+           BINDING = 33, DESCRIPTOR_SET = 34, OFFSET = 35, FRAG_COORD_BUILTIN = 15, DEPTH_REPLACING = 12 };
+    if (words < 5 || source[0] != 0x07230203) return 0;
+    if (capacity < 5) return SIZE_MAX;
+    uint32_t base = source[3], coord = 0, input_vec4 = INPUT_VEC4, entry = 0;
+    if (base > UINT32_MAX - ADDED_IDS) return 0;
+    int class_mask = coverage_kind >= VK_RT05_UNVERIFIED_CLASS;
+    int depth_key = coverage_kind == VK_RT05_UNVERIFIED_DEPTH;
+    int modulation = coverage_kind == VK_RT05_CLASS_MODULATION;
+    if (class_mask) input_vec4 = bool_type = 0;
+    for (size_t i = 5; i < words;) {
+        const uint32_t *op = source + i;
+        uint32_t length = *op >> 16;
+        if (!length || length > words - i) return 0;
+        switch (*op & 0xffff) {
+        case ENTRY_POINT:
+            if (length < 4) return 0;
+            if (class_mask) entry = op[2];
+            break;
+        case EXECUTION_MODE:
+            if (length < 3) return 0;
+            if (class_mask && op[2] == DEPTH_REPLACING) depth_key = 0;
+            break;
+        case TYPE_BOOL:
+            if (length < 2) return 0;
+            if (class_mask) bool_type = op[1];
+            break;
+        case TYPE_INT:
+            if (length < 4) return 0;
+            break;
+        case TYPE_POINTER:
+            if (length < 4) return 0;
+            if (class_mask && op[2] == INPUT && op[3] == VEC4) input_vec4 = op[1];
+            break;
+        case DECORATE:
+            if (length < 3) return 0;
+            if (op[2] == BUILTIN) {
+                if (length < 4) return 0;
+                if (class_mask && op[3] == FRAG_COORD_BUILTIN) coord = op[1];
+            }
+            break;
+        case FUNCTION:
+            if (length < 5) return 0;
+            break;
+        }
+        i += length;
+    }
+    if (class_mask && (!input_vec4 || !bool_type || !entry)) return 0;
+    memcpy(out, source, 5 * sizeof *out);
+    out[3] = base + ADDED_IDS;
+    size_t n = 5;
+#define ID(name) (base + (name))
+#define RESERVE(count) do { if ((count) > capacity - n) return SIZE_MAX; } while (0)
+#define EMIT(op, ...) do { \
+        const uint32_t args[] = {__VA_ARGS__}; \
+        RESERVE(1 + sizeof args / sizeof *args); \
+        out[n++] = (uint32_t)(sizeof args / sizeof *args + 1) << 16 | (op); \
+        memcpy(out + n, args, sizeof args); \
+        n += sizeof args / sizeof *args; \
+    } while (0)
+    int in_entry = !class_mask, declared = 0;
+    for (size_t i = 5; i < words;) {
+        uint32_t length = source[i] >> 16;
+        switch (source[i] & 0xffff) {
+        case ENTRY_POINT:
+            if (coord) break;
+            if (length == UINT16_MAX) return 0;
+            RESERVE(length + 1);
+            memcpy(out + n, source + i, length * sizeof *out);
+            out[n] += 1u << 16;
+            n += length;
+            out[n++] = ID(FRAG_COORD);
+            i += length;
+            continue;
+        case TYPE_INT:
+            if (source[i + 1] != UINT) break;
+            if (!coord) EMIT(DECORATE, ID(FRAG_COORD), BUILTIN, FRAG_COORD_BUILTIN);
+            EMIT(DECORATE, ID(MASK_ARRAY), ARRAY_STRIDE, sizeof(uint32_t));
+            EMIT(DECORATE, ID(MASK_BLOCK), BLOCK);
+            EMIT(MEMBER_DECORATE, ID(MASK_BLOCK), 0, OFFSET, 0);
+            EMIT(DECORATE, ID(MASK), DESCRIPTOR_SET, 0);
+            EMIT(DECORATE, ID(MASK), BINDING, VK_RT05_COVERAGE_BINDING);
+            break;
+        case FUNCTION:
+            if (class_mask) in_entry = source[i + 2] == entry;
+            if (declared) break;
+            declared = 1;
+            EMIT(TYPE_ARRAY, ID(MASK_ARRAY), UINT);
+            EMIT(TYPE_STRUCT, ID(MASK_BLOCK), ID(MASK_ARRAY));
+            EMIT(TYPE_POINTER, ID(MASK_PTR), STORAGE_BUFFER, ID(MASK_BLOCK));
+            EMIT(TYPE_POINTER, ID(WORD_PTR), STORAGE_BUFFER, UINT);
+            EMIT(CONSTANT, UINT, ID(ZERO), 0);
+            EMIT(CONSTANT, UINT, ID(ONE), 1);
+            EMIT(CONSTANT, UINT, ID(MARK), coverage_kind);
+            EMIT(CONSTANT, UINT, ID(WIDTH), VK_RT05_COVERAGE_WIDTH);
+            if (depth_key || modulation) {
+                EMIT(CONSTANT, UINT, ID(TWO), 2);
+                EMIT(CONSTANT, UINT, ID(ONE_FLOAT_BITS), 0x3f800000u);
+            }
+            if (!coord) EMIT(VARIABLE, input_vec4, ID(FRAG_COORD), INPUT);
+            EMIT(VARIABLE, ID(MASK_PTR), ID(MASK), STORAGE_BUFFER);
+            break;
+        case FUNCTION_END:
+            if (class_mask) in_entry = 0;
+            break;
+        case RETURN:
+            if (!in_entry) break;
+            // Word zero is the enable flag. Rejected composites bind the read-only zero buffer.
+            EMIT(ACCESS_CHAIN, ID(WORD_PTR), ID(HEADER_PTR), ID(MASK), ID(ZERO), ID(ZERO));
+            EMIT(LOAD, UINT, ID(HEADER), ID(HEADER_PTR));
+            EMIT(NOT_EQUAL, bool_type, ID(ENABLED), ID(HEADER), ID(ZERO));
+            EMIT(SELECTION_MERGE, ID(FINISH), 0);
+            EMIT(BRANCH_CONDITIONAL, ID(ENABLED), ID(SET_PIXEL), ID(FINISH));
+            EMIT(LABEL, ID(SET_PIXEL));
+            EMIT(LOAD, VEC4, ID(COORD), coord ? coord : ID(FRAG_COORD));
+            EMIT(EXTRACT, FLOAT, ID(FLOAT_X), ID(COORD), 0);
+            EMIT(EXTRACT, FLOAT, ID(FLOAT_Y), ID(COORD), 1);
+            EMIT(CONVERT_F_TO_U, UINT, ID(X), ID(FLOAT_X));
+            EMIT(CONVERT_F_TO_U, UINT, ID(Y), ID(FLOAT_Y));
+            EMIT(MULTIPLY, UINT, ID(ROW), ID(Y), ID(WIDTH));
+            EMIT(ADD, UINT, ID(PIXEL), ID(ROW), ID(X));
+            EMIT(ADD, UINT, ID(WORD), ID(PIXEL), ID(ONE));
+            EMIT(ACCESS_CHAIN, ID(WORD_PTR), ID(PIXEL_PTR), ID(MASK), ID(ZERO), ID(WORD));
+            if (depth_key || modulation) {
+                // The exact modulation shader stores its binary multiplier in %81 before writing RGBA.
+                if (modulation) EMIT(LOAD, FLOAT, ID(FLOAT_Z), 81);
+                else EMIT(EXTRACT, FLOAT, ID(FLOAT_Z), ID(COORD), 2);
+                EMIT(BITCAST, UINT, ID(DEPTH_BITS), ID(FLOAT_Z));
+                EMIT(SHIFT_LEFT, UINT, ID(DEPTH_KEY), ID(DEPTH_BITS), ID(TWO));
+                EMIT(UGREATER, bool_type, ID(OUTSIDE), ID(DEPTH_BITS), ID(ONE_FLOAT_BITS));
+                EMIT(SELECT, UINT, ID(CLASS_KEY), ID(OUTSIDE), ID(ZERO), ID(DEPTH_KEY));
+                EMIT(ATOMIC_UMIN, UINT, ID(PREVIOUS), ID(PIXEL_PTR), ID(ONE), ID(ZERO), ID(CLASS_KEY));
+            } else if (class_mask) {
+                EMIT(ATOMIC_UMIN, UINT, ID(PREVIOUS), ID(PIXEL_PTR), ID(ONE), ID(ZERO), ID(ZERO));
+            } else {
+                // Set separate composite bits without ordering their fragment stores.
+                EMIT(ATOMIC_OR, UINT, ID(PREVIOUS), ID(PIXEL_PTR), ID(ONE), ID(ZERO), ID(MARK));
+            }
+            EMIT(BRANCH, ID(FINISH));
+            EMIT(LABEL, ID(FINISH));
+            break;
+        }
+        RESERVE(length);
+        memcpy(out + n, source + i, length * sizeof *out);
+        n += length;
+        i += length;
+    }
+#undef EMIT
+#undef RESERVE
+#undef ID
+    return n;
+}
+
+const GfxShader *vk_rt05_coverage_shader(const GfxShader *fs, int *kind) {
+    static const GfxShader *variants[2];
+    if (!vk_ctx()->has_fragment_stores) return NULL;
+    uint64_t hash = shader_hash(fs);
+    if (hash == RT05_COMPOSITE_FS) *kind = VK_RT05_COVERED;
+    else if (hash == RT05_NATIVE_CLASS_ZERO_FS) *kind = VK_RT05_REPLACED;
+    else return NULL;
+    const GfxShader **variant = &variants[*kind - 1];
+    if (*variant) return *variant;
+    uint64_t words = 0;
+    const uint32_t *source = gfx_shader_spirv(fs, &words);
+    // The exact shader hash above fixes the types, interface and return that the patch uses.
+    if (words > SIZE_MAX / sizeof(uint32_t) - RT05_COVERAGE_SPARE_WORDS) return NULL;
+    size_t capacity = (size_t)words + RT05_COVERAGE_SPARE_WORDS;
+    uint32_t *module = malloc(capacity * sizeof *module);
+    if (!module) return NULL;
+    size_t size = rt05_coverage_spirv(source, (size_t)words, module, capacity, (unsigned)*kind);
+    if (size && size != SIZE_MAX) *variant = gfx_shader_coverage_variant(fs, module, size, VK_RT05_COVERAGE_BINDING);
+    free(module);
+    return *variant;
+}
+
+static void rt05_class_patch_full(void);
+
+const GfxShader *vk_rt05_class_shader(const GfxShader *fs, int kind) {
+    static struct { const GfxShader *source, *variant; int kind, full; } cache[128];
+    static unsigned count;
+    if (!fs || !vk_ctx()->has_fragment_stores) return NULL;
+    unsigned slot = 0;
+    for (; slot < count; slot++)
+        if (cache[slot].source == fs && cache[slot].kind == kind) break;
+    if (slot == count) {
+        if (count == sizeof cache / sizeof cache[0]) return NULL;
+        uint64_t words = 0;
+        const uint32_t *source = gfx_shader_spirv(fs, &words);
+        if (words > SIZE_MAX / sizeof(uint32_t) - RT05_COVERAGE_SPARE_WORDS) return NULL;
+        size_t capacity = (size_t)words + RT05_COVERAGE_SPARE_WORDS;
+        uint32_t *module = malloc(capacity * sizeof *module);
+        if (!module) return NULL;
+        size_t size = rt05_coverage_spirv(source, (size_t)words, module, capacity, (unsigned)kind);
+        int full = size == SIZE_MAX;
+        const GfxShader *variant = size && !full ? gfx_shader_coverage_variant(fs, module, size, VK_RT05_COVERAGE_BINDING) : NULL;
+        free(module);
+        cache[count++] = (typeof(cache[0])){fs, variant, kind, full};
+    }
+    // An uninstrumented class writer leaves this capture on native lighting.
+    if (cache[slot].full && vk_dump_geometry_active()) rt05_class_patch_full();
+    return cache[slot].variant;
 }
 
 // Per pass: distinct pipeline + texture sets, draws, 3D textures to copy at its end.
@@ -730,21 +980,45 @@ static struct {
 
 static struct {
     VkImage scene, device, linear;
-    VkImage raster;
+    VkImage raster, class_input, material_ready;
     const VkTexImage *depth[2];
     VkImageView shadow;
     VkExecTarget material;
+    const VkTexImage *classes;
+    uint64_t class_fence, class_token, class_mask_fence;
+    int class_slot, class_rewritten, class_green_written, class_patch_full;
     const VkTexImage *guides[3];
     VkDescriptorBufferInfo filter_lighting, filter_camera;
     float c4[45 * 4];
     uint64_t fence;
-    int last_filter, sampled;
+    int last_filter, sampled, depth_invalid;
 } rt03_frame;
 
-static const VkTexImage *rt03_texture_input(const VkExec *ex, int slot, VkFormat format, uint32_t width, uint32_t height) {
-    view_t view;
+static const VkTexImage *rt05_bound_texture(VkExec *ex, int stage, int slot, unsigned channels, samp_par *sampler) {
+    VkDescriptorImageInfo descriptor;
+    uint32_t mapping;
+    const VkTexImage *image = vk_exec_bound_sampled_locked(ex, stage, slot, &descriptor, &mapping);
+    if (!image || image->gone || descriptor.imageLayout != VK_IMAGE_LAYOUT_GENERAL || image->levels != 1) return NULL;
+    for (unsigned i = 0; i < channels; i++)
+        if ((uint8_t)(mapping >> (8 * i)) != NVN_TEXTURE_SWIZZLE_R + i) return NULL;
+    int id = NVN_HANDLE_SAMP(ex->tex[nvn_stage(stage)][slot]);
+    if (sampler && !vk_sampler_bound_params_locked(id, descriptor.sampler, sampler)) return NULL;
+    return image;
+}
+
+static const VkTexImage *rt03_texture_input(VkExec *ex, int slot, VkFormat format, uint32_t width,
+                                           uint32_t height, unsigned channels, samp_par *sampler) {
+    uint64_t texture = ex->tex[nvn_stage(GFX_STAGE_FS)][slot];
     int has_view = 0;
-    const VkTexImage *t = vk_texture_by_id(NVN_HANDLE_TEX(ex->tex[nvn_stage(GFX_STAGE_FS)][slot]), &view, &has_view);
+    const VkTexImage *t;
+    if (vk_rt05_shadows) {
+        vk_texture_lock();
+        t = rt05_bound_texture(ex, GFX_STAGE_FS, slot, channels, sampler);
+        vk_texture_unlock();
+    } else {
+        t = vk_texture_by_id(NVN_HANDLE_TEX(texture), NULL, &has_view);
+        if (sampler && !vk_sampler_params(NVN_HANDLE_SAMP(texture), sampler)) return NULL;
+    }
     if (!t || has_view || t->format != format || t->width != width || t->height != height || t->samples != 1 ||
         t->type != VK_IMAGE_TYPE_2D || t->layers != 1 || !(t->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
         t->image == ex->depth.image)
@@ -770,14 +1044,214 @@ static int rt03_sun_contract(VkExec *ex, const uint8_t *camera) {
     return alignment > .9998f * sqrtf(cascade_length * light_length);
 }
 
-static void rt03_lighting_draw(VkExec *ex, const VkPipeState *state) {
+static int rt05_fullscreen_producer(const VkExec *ex, const VkPipeState *state, VkViewport viewport) {
+    if (state->raster_discard || state->prim != NVN_DRAW_PRIMITIVE_TRIANGLES || state->prim_restart || state->samples != 1 ||
+        state->poly.mode != NVN_POLYGON_MODE_FILL || state->poly.cull != NVN_FACE_BACK ||
+        state->poly.front != NVN_FRONT_FACE_CCW || state->poly.offset_en || vk_pipeline_volume_bias(state) ||
+        state->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS || state->ms.a2c ||
+        viewport.x || viewport.y != ex->pass_h || viewport.width != ex->pass_w || viewport.height != -(float)ex->pass_h ||
+        viewport.minDepth != 0 || viewport.maxDepth != 1)
+        return 0;
+    VkRect2D scissor = vk_exec_scissor(ex);
+    return !scissor.offset.x && !scissor.offset.y && scissor.extent.width == ex->pass_w && scissor.extent.height == ex->pass_h;
+}
+
+static int rt05_sunlight_target(const VkExecTarget *target) {
+    return target->image && target->width == 800 && target->height == 448 && !target->level && !target->base_layer &&
+           target->layers == 1 && target->view_type == VK_IMAGE_VIEW_TYPE_2D && target->samples == 1;
+}
+
+static int rt05_sunlight_producer(const VkExec *ex, const VkPipeState *state, VkViewport viewport,
+                                  const p_draw_idx *packet, uint64_t fragment) {
+    uint64_t vertex = fragment == 0xdb4505863f537878ull ? 0x59b16ee94b9f8f7bull : 0x658299dc62ca1bb1ull;
+    // The private image replaces the sampled sunlight at its native extent.
+    return rt05_sunlight_target(&ex->color[0]) && packet && packet->count == 6 && packet->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT && packet->instances == 1 &&
+           rt05_fullscreen_producer(ex, state, viewport) && shader_hash(state->vs) == vertex &&
+           (vk_pipeline_target_wmask(state, 0) & 8) && !(state->color.blend_en & 1) &&
+           state->color.logic_op == NVN_LOGIC_OP_COPY && ex->depth.format == VK_FORMAT_D16_UNORM &&
+           state->ds.dt && !state->ds.dw && state->ds.df == NVN_DEPTH_FUNC_EQUAL && !state->ds.st;
+}
+
+// The depth downsample must sample the current G-buffer material plane.
+static void rt05_class_binding(VkExec *ex, const VkPipeState *state, VkViewport viewport, const p_draw_idx *packet) {
+    if (!rt03_frame.classes || ex->fence != rt03_frame.class_fence ||
+        ex->pass_w != 800 || ex->pass_h != 448 || ex->color[7].format != VK_FORMAT_R32_SFLOAT ||
+        shader_hash(state->fs) != 0xab5dc86e95207e85ull) return;
+    rt03_frame.class_token = 0;
+    // The class swizzle is sampled by a depth-only downsample with color writes disabled.
+    if (!packet || packet->count != 6 || packet->itype != NVN_INDEX_TYPE_UNSIGNED_BYTE || packet->instances != 350 ||
+        !rt05_fullscreen_producer(ex, state, viewport) || shader_hash(state->vs) != 0xe5b7b53fff4c5a9bull ||
+        ex->depth.format != VK_FORMAT_D16_UNORM || !state->ds.dt || !state->ds.dw ||
+        state->ds.df != NVN_DEPTH_FUNC_ALWAYS || state->ds.st) return;
+    vk_texture_lock();
+    // The native downsample decodes material from sampled red. RT05 also reads the physical green motion class.
+    const VkTexImage *image = rt05_bound_texture(ex, GFX_STAGE_FS, 0, 1, NULL);
+    int slot = NVN_HANDLE_TEX(ex->tex[NVN_SHADER_STAGE_FRAGMENT][0]);
+    if (image == rt03_frame.classes && rt05_bound_texture(ex, GFX_STAGE_VS, 0, 1, NULL) == image) {
+        rt03_frame.class_slot = slot;
+        rt03_frame.class_token = vk_texture_slot_token(slot);
+    }
+    vk_texture_unlock();
+}
+
+static VkImageView rt05_class_view(const VkExec *ex) {
+    if (!rt03_frame.class_token || ex->fence != rt03_frame.class_fence) return VK_NULL_HANDLE;
+    const VkTexImage *image = rt03_frame.classes;
+    vk_texture_lock();
+    int valid = image && vk_texture_slot_token(rt03_frame.class_slot) == rt03_frame.class_token &&
+                vk_texture_cached_slot_locked(rt03_frame.class_slot) == image && !image->gone;
+    VkImageView view = valid ? vk_exec_target_view(image, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_VIEW_TYPE_2D,
+                                                    VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0) : VK_NULL_HANDLE;
+    vk_texture_unlock();
+    return view;
+}
+
+static void rt05_material_draw(VkExec *ex, const VkPipeState *state, VkViewport viewport, const p_draw_idx *packet) {
+    if (!vk_rt03_ready || !ex->depth.image || ex->fence != rt03_frame.fence ||
+        ex->pass_w != 1600 || ex->pass_h != 896 || ex->color[0].image != rt03_frame.scene ||
+        ex->depth.format != VK_FORMAT_D16_UNORM || !ex->depth.img || ex->depth.level || ex->depth.base_layer ||
+        ex->depth.samples != 1 || ex->depth.layers != 1 ||
+        !packet || packet->count != 6 || packet->itype != NVN_INDEX_TYPE_UNSIGNED_BYTE || packet->instances != 350 ||
+        shader_hash(state->vs) != 0x5c304d92ccd2171bull || shader_hash(state->fs) != 0xc8ed0d19ffcee313ull ||
+        !rt05_fullscreen_producer(ex, state, viewport) || vk_pipeline_target_wmask(state, 0) ||
+        !state->ds.dt || !state->ds.dw || state->ds.df != NVN_DEPTH_FUNC_ALWAYS || state->ds.st)
+        return;
+
+    vk_texture_lock();
+    const VkTexImage *source = rt05_bound_texture(ex, GFX_STAGE_FS, 0, 1, NULL);
+    if (source && !source->gone && source->format == VK_FORMAT_R8G8B8A8_UNORM &&
+        source->width == 1600 && source->height == 896 && source->levels == 1 && source->layers == 1 &&
+        (!rt03_frame.classes || source == rt03_frame.classes) &&
+        rt05_bound_texture(ex, GFX_STAGE_VS, 0, 1, NULL) == source)
+        rt03_frame.material_ready = ex->depth.image;
+    vk_texture_unlock();
+}
+
+static void rt05_filter_write(const VkExec *ex, VkImage image, int writes_alpha, int replaces_scene_rgb) {
+    if (!vk_rt05_shadows || !image) return;
+    int depth = image == rt03_frame.linear || image == rt03_frame.device;
+    if (depth && !rt03_frame.fence) rt03_frame.depth_invalid = 1;
+    if (ex->fence != rt03_frame.fence) return;
+    // The covered contribution can survive later additive lights, but a replacement invalidates contact coverage.
+    if (replaces_scene_rgb && image == rt03_frame.scene) rt03_frame.material = (VkExecTarget){0};
+    if (!rt03_frame.raster) return;
+    if (image == rt03_frame.material_ready) {
+        rt03_frame.material_ready = VK_NULL_HANDLE;
+        rt03_frame.material = (VkExecTarget){0};
+    }
+    // A guide write can retire the later contact correction without undoing the completed composite.
+    if (rt03_frame.material.img) {
+        for (unsigned i = 0; i < 3; i++) {
+            if (rt03_frame.guides[i] && image == rt03_frame.guides[i]->image) {
+                rt03_frame.material = (VkExecTarget){0};
+                break;
+            }
+        }
+    }
+    // Sunlight supplies alpha first. The remaining channels become final at the RGB filter.
+    int raster = image == rt03_frame.raster && (writes_alpha || rt03_frame.last_filter || vk_rt03_ready);
+    int classes = image == rt03_frame.class_input && vk_rt03_ready;
+    if (!depth && !raster && !classes) return;
+    rt03_frame.last_filter = 0;
+    vk_rt03_ready = 0;
+    rt03_frame.raster = VK_NULL_HANDLE;
+    rt03_frame.shadow = VK_NULL_HANDLE;
+    rt03_frame.material = (VkExecTarget){0};
+}
+
+static int rt05_linear_depth_producer(const VkPipeState *state) {
+    if (state->ds.df != NVN_DEPTH_FUNC_LEQUAL) return 0;
+
+    // These depth-tested producers encode view Z in target 7. The ray shader rejects mismatched pixels.
+    static const uint64_t shaders[][2] = {
+        {0x8c171ee866c4152bull, 0x7b7d07cd75b9c324ull},
+        {0x5212dec89c4a4a7full, 0x1d8b7d0b59fbc0aaull},
+        {0x55ecd01c172a94b6ull, 0x53bfe59f4a322ebfull},
+        {0x78b40585a24076e4ull, 0x1d8b7d0b59fbc0aaull},
+        {0xd7413ed55996b234ull, 0xce84eeb81f18e617ull},
+    };
+    uint64_t vs = shader_hash(state->vs), fs = shader_hash(state->fs);
+    for (unsigned i = 0; i < sizeof shaders / sizeof shaders[0]; i++)
+        if (vs == shaders[i][0] && fs == shaders[i][1]) return 1;
+    return 0;
+}
+
+static int rt05_disjoint_material(VkExec *ex, const VkPipeState *state, VkViewport viewport) {
+    const VkExecTarget *d = &ex->depth, *m = &rt03_frame.material;
+    if (d->image != m->image || d->level != m->level || d->base_layer != m->base_layer || d->layers != m->layers ||
+        d->format != VK_FORMAT_D16_UNORM || d->samples != 1 || state->samples != 1 ||
+        !state->ds.dt || state->ds.dw || state->ds.df != NVN_DEPTH_FUNC_EQUAL || state->ds.st ||
+        !state->depth_minus_w || state->poly.offset_en || viewport.minDepth != 0 || viewport.maxDepth != 1)
+        return 0;
+
+    // These native fullscreen composites encode c11[25].x into the same D16 class grid.
+    // Their fragment shaders test that depth early. A nonzero class cannot touch the admitted class-zero pixels.
+    uint64_t vs = shader_hash(state->vs), fs = shader_hash(state->fs);
+    switch (vs) {
+    case 0xffade771bd23a92bull:
+        if (fs != 0x359471aab3ebf813ull && fs != 0x97f2233545068749ull) return 0;
+        break;
+    case 0xd9912cbe6b3033b7ull:
+        if (fs != 0xd9c53e5912379acdull) return 0;
+        break;
+    case 0x66db7195432acf62ull:
+        if (fs != 0x35f377f821a4dfbbull && fs != 0xb02520796be7c545ull && fs != 0x8bf1c3e33a0aab1cull &&
+            fs != 0x2219ba0cf1da999cull && fs != 0x5dbe889de9c7adccull && fs != 0x381ac14060e9617dull)
+            return 0;
+        break;
+    default:
+        return 0;
+    }
+    const uint8_t *c4 = vk_exec_bound_uniform(ex, GFX_STAGE_VS, 4, 148 * 16, 0);
+    const uint8_t *c11 = vk_exec_bound_uniform(ex, GFX_STAGE_VS, 11, 26 * 16, 0);
+    if (!c4 || !c11) return 0;
+    float offset, material;
+    memcpy(&offset, c4 + 147 * 16 + 8, sizeof offset);
+    memcpy(&material, c11 + 25 * 16, sizeof material);
+    return offset == .5f && material >= 1 && material < 256;
+}
+
+int vk_rt05_replaces_rgb(const VkPipeState *state, unsigned target, uint32_t mask) {
+    const blend_st *blend = &state->blend[target];
+    int additive = (state->color.blend_en & (1u << target)) && state->color.logic_op == NVN_LOGIC_OP_COPY &&
+                   blend->dst_rgb == NVN_BLEND_FUNC_ONE && blend->eq_rgb == NVN_BLEND_EQUATION_ADD;
+    return (mask & 7) && !additive && !state->raster_discard;
+}
+
+static void rt05_draw_writes(VkExec *ex, const VkPipeState *state,
+                             int gbuffer_depth_update, VkViewport viewport, int measured_replacement) {
+    for (unsigned i = 0; i < ex->pass_ncolor; ++i) {
+        if (!ex->color[i].image || (gbuffer_depth_update && i == 7)) continue;
+        uint32_t mask = vk_pipeline_target_wmask(state, (int)i);
+        if (!mask) continue;
+        int replaces_rgb = vk_rt05_replaces_rgb(state, i, mask);
+        if (replaces_rgb && !i && vk_rt05_scene_mask_pending(ex) &&
+            (measured_replacement || rt05_disjoint_material(ex, state, viewport)))
+            replaces_rgb = 0;
+        rt05_filter_write(ex, ex->color[i].image, (mask & 8) != 0, replaces_rgb);
+    }
+    if (!gbuffer_depth_update && state->ds.dt && state->ds.dw) rt05_filter_write(ex, ex->depth.image, 0, 0);
+}
+
+static void rt03_lighting_draw(VkExec *ex, const VkPipeState *state, VkViewport viewport, const p_draw_idx *packet) {
+    if (vk_rt05_shadows) {
+        rt05_class_binding(ex, state, viewport, packet);
+        rt05_material_draw(ex, state, viewport, packet);
+    }
     if (rt03_frame.material.img && ex->depth.image == rt03_frame.material.image && state->ds.dw)
         rt03_frame.material = (VkExecTarget){0};
     if (ex->pass_w == 800 && ex->pass_h == 448 && ex->pass_ncolor == 1 &&
         ex->color[0].image == rt03_frame.raster && rt03_frame.fence == ex->fence && !vk_rt03_ready) {
         int override = 0;
-        const VkTexImage *source = vk_texture_by_id(NVN_HANDLE_TEX(ex->tex[nvn_stage(GFX_STAGE_FS)][0]), NULL, &override);
-        rt03_frame.last_filter = pass_draws == 1 && shader_hash(state->fs) == 0xdf84611abe1df0aaull &&
+        const VkTexImage *source = vk_rt05_shadows ?
+            rt03_texture_input(ex, 0, VK_FORMAT_R8G8B8A8_UNORM, 400, 224, 3, NULL) :
+            vk_texture_by_id(NVN_HANDLE_TEX(ex->tex[nvn_stage(GFX_STAGE_FS)][0]), NULL, &override);
+        // The final filter updates RGB and retains the raster alpha from the preceding pass.
+        int writes = !vk_rt05_shadows || (rt05_sunlight_target(&ex->color[0]) && packet &&
+            packet->count == 3 && packet->instances == 1 && rt05_fullscreen_producer(ex, state, viewport) &&
+            shader_hash(state->vs) == 0x42ee118250f86761ull && vk_pipeline_target_wmask(state, 0) == 7 &&
+            !(state->color.blend_en & 1) && state->color.logic_op == NVN_LOGIC_OP_COPY && !state->ds.dt && !state->ds.st);
+        rt03_frame.last_filter = pass_draws == 1 && writes && shader_hash(state->fs) == 0xdf84611abe1df0aaull &&
                                  source && !override && source->format == VK_FORMAT_R8G8B8A8_UNORM &&
                                  source->width == 400 && source->height == 224;
     }
@@ -786,6 +1260,10 @@ static void rt03_lighting_draw(VkExec *ex, const VkPipeState *state) {
         return;
     uint64_t fs = shader_hash(state->fs);
     int known = fs == 0x7ea5ea0fe00fa2a2ull || fs == 0xdb4505863f537878ull || fs == 0xbfc6ac5af20e4579ull;
+    if (vk_rt05_shadows && known && !rt05_sunlight_producer(ex, state, viewport, packet, fs)) {
+        rt03_light.invalid = 1;
+        return;
+    }
     const uint8_t *block = known && ex->ubo[nvn_stage(GFX_STAGE_FS)][1].size == 0x940 ?
                            vk_exec_bound_uniform(ex, GFX_STAGE_FS, 4, sizeof rt03_light.c4, 0) : NULL;
     if (block && !rt03_sun_contract(ex, block)) {
@@ -794,8 +1272,13 @@ static void rt03_lighting_draw(VkExec *ex, const VkPipeState *state) {
         return;
     }
     VkDescriptorBufferInfo mode = vk_exec_uniform_descriptor(ex, GFX_STAGE_FS, 13, 4 * 16);
-    const VkTexImage *d = block && mode.buffer ? rt03_texture_input(ex, 7, VK_FORMAT_D32_SFLOAT, 1600, 896) : NULL;
-    const VkTexImage *l = d ? rt03_texture_input(ex, 4, VK_FORMAT_R32_SFLOAT, 1600, 896) : NULL;
+    const VkTexImage *d = block && mode.buffer ? rt03_texture_input(ex, 7, VK_FORMAT_D32_SFLOAT, 1600, 896, 1, NULL) : NULL;
+    // This native material draw reads device depth only. Keep the linear depth already proved by this pass.
+    const VkTexImage *l = NULL;
+    if (d) {
+        l = vk_rt05_shadows && fs == 0xdb4505863f537878ull ? rt03_light.linear :
+            rt03_texture_input(ex, 4, VK_FORMAT_R32_SFLOAT, 1600, 896, 1, NULL);
+    }
     if (!l || (rt03_light.valid && (rt03_light.device != d || rt03_light.linear != l ||
                                    rt03_light.mode.buffer != mode.buffer || rt03_light.mode.offset != mode.offset ||
                                    memcmp(rt03_light.c4, block, sizeof rt03_light.c4)))) {
@@ -809,17 +1292,161 @@ static void rt03_lighting_draw(VkExec *ex, const VkPipeState *state) {
     memcpy(rt03_light.c4, block, sizeof rt03_light.c4);
 }
 
+static void rt05_export(VkExec *ex, VkImage image, VkFormat format, unsigned w, unsigned h, const char *signal) {
+    char name[64];
+    snprintf(name, sizeof name, "rt05-%02u-%s", rt04_step, signal);
+    const char *why = image ? copy_out(ex, image, format, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, w, h, 1, name) : "no image";
+    if (why) rt_log("rt05: %s export failed: %s", name, why);
+}
+
+static int rt03_scene_view(const VkExecTarget *target) {
+    // RT05 history keys the scene by image, so every consumer must address the same color subresource.
+    return !vk_rt05_shadows || (target->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+        target->width == 1600 && target->height == 896 && target->samples == 1 &&
+        !target->level && !target->base_layer && target->layers == 1 && !target->is3d && !target->blocks &&
+        target->view_type == VK_IMAGE_VIEW_TYPE_2D);
+}
+
+int vk_rt05_coverage_warm(void) {
+    // A stepped replay can skip the caster warmup frame, so request coverage variants as the draws appear.
+    if (!vk_rt03_timing || dump_frame != UINT64_MAX || frame_step_world_us() <= 0) return 0;
+    static struct { uint64_t frame; unsigned config; int supported; } cache;
+    uint64_t frame = frame_now();
+    unsigned config = cfg_version();
+    // Capture support queries Vulkan properties and commands. Share the result across the frame's draws.
+    if (cache.frame != frame || cache.config != config) {
+        cache.supported = vk_scene_capture_supported();
+        cache.frame = frame;
+        cache.config = config;
+    }
+    return cache.supported;
+}
+
+int vk_rt05_scene_mask_pending(const VkExec *ex) {
+    return vk_rt05_shadows && vk_rt03_ready && rt03_frame.material.img && ex->fence == rt03_frame.fence &&
+           ex->pass_w == VK_RT05_COVERAGE_WIDTH && ex->pass_h == VK_RT05_COVERAGE_HEIGHT &&
+           ex->color[0].image == rt03_frame.scene && rt03_scene_view(&ex->color[0]);
+}
+
+static int rt03_gbuffer(const VkExec *ex) {
+    return ex->pass_w == 1600 && ex->pass_h == 896 && ex->depth.format == VK_FORMAT_D32_SFLOAT &&
+           ex->color[5].format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && ex->color[7].format == VK_FORMAT_R32_SFLOAT &&
+           ex->color[5].image && ex->color[7].image && rt03_scene_view(&ex->color[5]);
+}
+
+int vk_dump_rt05_class_mask_ready(const VkExec *ex) {
+    return rt03_frame.class_mask_fence && rt03_frame.class_mask_fence == ex->fence;
+}
+
+void vk_dump_rt05_class_begin(VkExec *ex) {
+    if (!vk_rt05_shadows || !vk_dump_geometry_active() || !rt03_gbuffer(ex) ||
+        rt03_frame.class_mask_fence || ex->pass_layers != 1)
+        return;
+    VkDescriptorBufferInfo mask = vk_sun_composite_mask();
+    if (!mask.buffer) return;
+    vkCmdFillBuffer(ex->cb, mask.buffer, sizeof(uint32_t), mask.range - sizeof(uint32_t), VK_RT05_EMPTY_COVERAGE);
+    vkCmdFillBuffer(ex->cb, mask.buffer, 0, sizeof(uint32_t), 1);
+    VkMemoryBarrier2 barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT, .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
+    vkCmdPipelineBarrier2(ex->cb, &(VkDependencyInfo){.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+    ex->recorded += 3;
+    rt03_frame.class_mask_fence = ex->fence;
+}
+
+int vk_rt05_class_write(const VkExec *ex, const VkPipeState *state) {
+    if (!vk_rt05_shadows || !ex->in_pass || !rt03_gbuffer(ex) ||
+        state->raster_discard || state->poly.cull == NVN_FACE_FRONT_AND_BACK)
+        return 0;
+    GfxShaderIo output[32];
+    uint32_t outputs = state->fs ? gfx_shader_outputs(state->fs, output) : 0;
+    int green = ex->color[0].image && (vk_pipeline_target_wmask(state, 0) & 2) &&
+                (outputs & 1) && !output[0].packed && output[0].comps >= 2;
+    const blend_st *blend = &state->blend[0];
+    int copy = state->color.logic_op == NVN_LOGIC_OP_COPY &&
+               (!(state->color.blend_en & 1) ||
+                (blend->eq_rgb == NVN_BLEND_EQUATION_ADD &&
+                 blend->src_rgb == NVN_BLEND_FUNC_ONE && blend->dst_rgb == NVN_BLEND_FUNC_ZERO));
+    if (green && copy) return 1;
+    if (green && !(state->ds.dt && state->ds.dw) && !(outputs & (1u << 7)) &&
+        state->color.logic_op == NVN_LOGIC_OP_COPY && (state->color.blend_en & 1) &&
+        blend->src_rgb == NVN_BLEND_FUNC_DST_COLOR && blend->dst_rgb == NVN_BLEND_FUNC_ZERO &&
+        blend->eq_rgb == NVN_BLEND_EQUATION_ADD && shader_hash(state->fs) == RT05_CLASS_MODULATION_FS)
+        return VK_RT05_CLASS_MODULATION;
+    if (state->color.logic_op == NVN_LOGIC_OP_COPY && (state->color.blend_en & 1) &&
+        blend->src_rgb == NVN_BLEND_FUNC_ZERO && blend->dst_rgb == NVN_BLEND_FUNC_ONE &&
+        (blend->eq_rgb == NVN_BLEND_EQUATION_ADD || blend->eq_rgb == NVN_BLEND_EQUATION_REVERSE_SUB))
+        green = 0;
+    if (state->ds.dt && state->ds.dw && !state->poly.offset_en && !state->raster_discard)
+        return VK_RT05_UNVERIFIED_DEPTH;
+    if (green || (state->ds.dt && state->ds.dw) ||
+        ((outputs & (1u << 7)) && (vk_pipeline_target_wmask(state, 7) & 1)))
+        return VK_RT05_UNVERIFIED_CLASS;
+    return 0;
+}
+
+void vk_dump_rt05_class_drawn(const VkExec *ex, const VkPipeState *state, int tracked) {
+    if (rt03_frame.class_rewritten) return;
+    int writes = vk_rt05_class_write(ex, state);
+    if (writes == 1) {
+        rt03_frame.class_green_written = 1;
+    } else if (writes >= VK_RT05_UNVERIFIED_CLASS && !tracked) {
+        // A new receiver can otherwise inherit green from a previous draw.
+        rt03_frame.class_rewritten = 1;
+        rt03_frame.classes = NULL;
+        rt03_frame.class_token = 0;
+    }
+}
+
+void vk_dump_rt05_image_write(const VkExec *ex, const VkTexImage *image) {
+    if (!image || ex->chunked || !vk_dump_geometry_active()) return;
+    rt05_filter_write(ex, image->image, 1, 1);
+    // The initial sunlight can be overwritten before pass end publishes its raster image.
+    if (vk_rt05_shadows && ex->in_pass && rt03_light.valid &&
+        (image->image == ex->color[0].image || image->image == rt03_light.device->image ||
+         image->image == rt03_light.linear->image))
+        rt03_light.invalid = 1;
+    // A clear inside the G-buffer precedes publication. A transfer can end the pass and then overwrite its guide.
+    if ((ex->in_pass && ex->color[0].img == image && rt03_gbuffer(ex)) ||
+        (ex->fence == rt03_frame.class_fence && rt03_frame.classes == image)) {
+        rt03_frame.class_rewritten = 1;
+        rt03_frame.classes = NULL;
+        rt03_frame.class_token = 0;
+    }
+}
+
 static void rt03_lighting_end(VkExec *ex, int pass) {
-    if (rt03_shadows && ex->pass_w == 1600 && ex->pass_h == 896 && ex->depth.format == VK_FORMAT_D32_SFLOAT &&
-        ex->color[5].format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && ex->color[7].format == VK_FORMAT_R32_SFLOAT &&
-        ex->color[5].image && ex->color[7].image && !rt03_frame.fence) {
+    if (vk_rt05_shadows && rt03_frame.classes && rt03_frame.class_fence == ex->fence) {
+        for (unsigned i = 0; i < ex->pass_ncolor; i++) {
+            if (ex->color[i].img != rt03_frame.classes) continue;
+            rt03_frame.classes = NULL;
+            rt03_frame.class_token = 0;
+            break;
+        }
+    }
+    if (rt03_shadows && !rt03_frame.fence && rt03_gbuffer(ex)) {
         rt03_frame.scene = ex->color[5].image;
         rt03_frame.device = ex->depth.image;
         rt03_frame.linear = ex->color[7].image;
+        if (vk_rt05_shadows) {
+            const VkExecTarget *ids = &ex->color[0];
+            rt03_frame.class_fence = ex->fence;
+            rt03_frame.class_token = 0;
+            rt03_frame.classes = rt03_frame.class_green_written && !rt03_frame.class_rewritten && ids->img && ids->format == VK_FORMAT_R8G8B8A8_UNORM &&
+                ids->width == 1600 && ids->height == 896 && ids->samples == 1 && ids->layers == 1 &&
+                !ids->level && !ids->base_layer && ids->view_type == VK_IMAGE_VIEW_TYPE_2D &&
+                ids->img->image == ids->image && ids->img->format == ids->format &&
+                ids->img->levels == 1 && ids->img->layers == 1 &&
+                (ids->img->usage & VK_IMAGE_USAGE_SAMPLED_BIT) && !(ids->img->usage & VK_IMAGE_USAGE_STORAGE_BIT) ? ids->img : NULL;
+        }
     }
+    rt03_frame.class_green_written = 0;
     if (rt03_light.valid && !rt03_light.invalid) {
         if (!vk_sun_shadow_copy_mode(ex, &rt03_light.mode)) rt03_light.invalid = 1;
         if (rt03_shadows && !rt03_light.invalid && rt03_frame.scene && !rt03_frame.fence &&
+            (!vk_rt05_shadows || !rt03_frame.depth_invalid) &&
             rt03_frame.device == rt03_light.device->image && rt03_frame.linear == rt03_light.linear->image) {
             rt03_frame.fence = ex->fence;
             rt03_frame.raster = ex->color[0].image;
@@ -847,14 +1474,34 @@ static void rt03_lighting_end(VkExec *ex, int pass) {
         }
     }
     memset(&rt03_light, 0, sizeof rt03_light);
-    if (rt03_frame.last_filter && ex->color[0].image == rt03_frame.raster && ex->fence == rt03_frame.fence &&
+    if (rt03_frame.last_filter && !rt03_frame.class_patch_full &&
+        ex->color[0].image == rt03_frame.raster && ex->fence == rt03_frame.fence &&
         ex->color[0].img && !ex->color[0].level && !ex->color[0].base_layer && ex->color[0].samples == 1) {
         if (ex->nfbl) vk_exec_barrier(ex);
+        VkImageView classes = vk_rt05_shadows ? rt05_class_view(ex) : VK_NULL_HANDLE;
         rt03_frame.shadow = vk_scene_capture_sun(ex, rt03_frame.c4, rt03_frame.depth[0], rt03_frame.depth[1],
-                                                 ex->color[0].img);
+                                                 ex->color[0].img, classes, rt03_frame.scene);
         if (rt03_frame.shadow) {
+            rt03_frame.class_input = classes ? rt03_frame.classes->image : VK_NULL_HANDLE;
             vk_rt03_ready = 1;
         } else rt_log("rt03: same-frame inputs could not be verified, using raster sunlight");
+        if (rt03_frame.shadow && vk_rt05_debug) {
+            rt05_export(ex, vk_sun_debug_image(), VK_FORMAT_R8G8B8A8_UNORM, 800, 448, "debug");
+            if (vk_rt05_shadows == 1)
+                rt05_export(ex, vk_sun_cutout_image(), VK_FORMAT_R8G8B8A8_UNORM, 800, 448, "reference");
+            rt05_export(ex, vk_sun_shadow_image(1), VK_FORMAT_R8G8B8A8_UNORM, 800, 448, "status");
+            rt05_export(ex, rt03_frame.raster, VK_FORMAT_R8G8B8A8_UNORM, 800, 448, "raster");
+            rt05_export(ex, vk_sun_shadow_image(0), VK_FORMAT_R8G8B8A8_UNORM, 800, 448, "corrected");
+            rt05_export(ex, rt03_frame.linear, VK_FORMAT_R32_SFLOAT, 1600, 896, "depth");
+            if (classes && (rt03_frame.classes->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
+                rt05_export(ex, rt03_frame.classes->image, VK_FORMAT_R8G8B8A8_UNORM, 1600, 896, "classes");
+            const float *c4 = rt03_frame.c4;
+            rt_log("rt05: step %u real frame %llu world us %lld classes %d view "
+                   "%a %a %a %a %a %a %a %a %a %a %a %a projection %a %a near/far %a %a",
+                   rt04_step, (unsigned long long)frame_now(), (long long)frame_step_world_us(), !!classes,
+                   c4[0], c4[1], c4[2], c4[3], c4[4], c4[5], c4[6], c4[7], c4[8], c4[9], c4[10], c4[11],
+                   c4[28], c4[33], c4[56], c4[57]);
+        }
         if (rt03_frame.shadow && !vk_rt03_timing) {
             const char *before = copy_out(ex, rt03_frame.raster, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
                                           0, 0, 800, 448, 1, "rt03-raster-light");
@@ -890,24 +1537,47 @@ static void rt03_lighting_end(VkExec *ex, int pass) {
     }
 }
 
-static int rt03_clamped_sampler(uint64_t texture, samp_par *sampler) {
-    return vk_sampler_params(NVN_HANDLE_SAMP(texture), sampler) &&
-           sampler->ws == NVN_WRAP_MODE_CLAMP_TO_EDGE && sampler->wt == NVN_WRAP_MODE_CLAMP_TO_EDGE &&
+static void rt05_class_patch_full(void) {
+    rt03_frame.class_patch_full = 1;
+    vk_rt03_ready = 0;
+}
+
+static int rt03_clamped_sampler(const samp_par *sampler) {
+    return sampler->ws == NVN_WRAP_MODE_CLAMP_TO_EDGE && sampler->wt == NVN_WRAP_MODE_CLAMP_TO_EDGE &&
            sampler->aniso <= 1 && sampler->cmp_mode == NVN_COMPARE_MODE_NONE &&
            sampler->reduction == NVN_SAMPLER_REDUCTION_AVERAGE;
 }
 
 int vk_rt03_sun_pending(const VkExec *ex, const VkPipeState *state) {
     return vk_rt03_ready && !vk_rt04_probe_indices && ex->fence == rt03_frame.fence && ex->pass_w == 1600 && ex->pass_h == 896 &&
-           ex->color[0].image == rt03_frame.scene && ex->depth.format == VK_FORMAT_D16_UNORM &&
-           shader_hash(state->fs) == 0xf56c3234f86cdd83ull;
+           ex->color[0].image == rt03_frame.scene && rt03_scene_view(&ex->color[0]) && ex->depth.format == VK_FORMAT_D16_UNORM &&
+           shader_hash(state->fs) == RT05_COMPOSITE_FS;
 }
 
-VkImageView vk_rt03_sun_view(VkExec *ex, uint64_t texture, const VkPipeState *state, VkViewport viewport) {
+VkImageView vk_rt03_sun_view(VkExec *ex, uint64_t texture, const VkPipeState *state, VkViewport viewport,
+                             const p_draw_idx *indexed) {
     if (!vk_rt03_sun_pending(ex, state)) return VK_NULL_HANDLE;
+    if (vk_rt05_shadows) {
+        if (!rt03_frame.material_ready || rt03_frame.material_ready != ex->depth.image ||
+            !vk_sun_composite_ready(ex))
+            return VK_NULL_HANDLE;
+        // The game's direct-light tiles use an indexed quad and add source RGB to the scaled scene color.
+        if (!indexed || indexed->prim != NVN_DRAW_PRIMITIVE_TRIANGLES || indexed->count != 6 ||
+            indexed->itype != NVN_INDEX_TYPE_UNSIGNED_SHORT || indexed->base_vertex || indexed->base_instance ||
+            indexed->instances != 350 || state->raster_discard || state->poly.mode != NVN_POLYGON_MODE_FILL ||
+            state->poly.cull != NVN_FACE_BACK || state->poly.front != NVN_FRONT_FACE_CCW || state->samples != 1 ||
+            state->ms.a2c || (vk_pipeline_target_wmask(state, 0) & 7) != 7 || !(state->color.blend_en & 1) ||
+            state->color.logic_op != NVN_LOGIC_OP_COPY || state->blend[0].src_rgb != NVN_BLEND_FUNC_ONE ||
+            state->blend[0].dst_rgb != NVN_BLEND_FUNC_SRC_ALPHA || state->blend[0].eq_rgb != NVN_BLEND_EQUATION_ADD)
+            return VK_NULL_HANDLE;
+    }
     int override = 0;
-    const VkTexImage *t = vk_texture_by_id(NVN_HANDLE_TEX(texture), NULL, &override);
+    samp_par sunlight_sampler;
+    const VkTexImage *t = vk_rt05_shadows ?
+        rt03_texture_input(ex, 16, VK_FORMAT_R8G8B8A8_UNORM, 800, 448, 4, &sunlight_sampler) :
+        vk_texture_by_id(NVN_HANDLE_TEX(texture), NULL, &override);
     if (!t || override || t->image != rt03_frame.raster) return VK_NULL_HANDLE;
+    if (!vk_rt05_shadows && !vk_sampler_params(NVN_HANDLE_SAMP(texture), &sunlight_sampler)) return VK_NULL_HANDLE;
     // The fullscreen direct-light draw tests the D16 material class at depth 0.5.
     if (!ex->depth.img || !(ex->depth.img->usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
         ex->depth.level || ex->depth.base_layer || ex->depth.samples != 1 ||
@@ -928,18 +1598,17 @@ VkImageView vk_rt03_sun_view(VkExec *ex, uint64_t texture, const VkPipeState *st
     // The admitted composite can shift alpha within the original 2x2 tap cell only at this viewport scale.
     const float dims[] = {1600, 896, 1.0f / 1600, 1.0f / 896};
     if (memcmp(c4 + 18 * 16, dims, sizeof dims)) return VK_NULL_HANDLE;
-    const VkTexImage *depth = rt03_texture_input(ex, 4, VK_FORMAT_R32_SFLOAT, 1600, 896);
-    const VkTexImage *guides[] = {rt03_texture_input(ex, 5, VK_FORMAT_R32_SFLOAT, 800, 448),
-        rt03_texture_input(ex, 18, VK_FORMAT_R8G8B8A8_UNORM, 800, 448),
-        rt03_texture_input(ex, 1, VK_FORMAT_R8G8B8A8_UNORM, 1600, 896)};
+    samp_par inputs[4];
+    const VkTexImage *depth = rt03_texture_input(ex, 4, VK_FORMAT_R32_SFLOAT, 1600, 896, 1, &inputs[0]);
+    const VkTexImage *guides[] = {rt03_texture_input(ex, 5, VK_FORMAT_R32_SFLOAT, 800, 448, 1, &inputs[1]),
+        rt03_texture_input(ex, 18, VK_FORMAT_R8G8B8A8_UNORM, 800, 448, 1, &inputs[2]),
+        rt03_texture_input(ex, 1, VK_FORMAT_R8G8B8A8_UNORM, 1600, 896, 2, &inputs[3])};
     VkDescriptorBufferInfo lighting = vk_exec_uniform_descriptor(ex, GFX_STAGE_FS, 13, 20 * 16);
     VkDescriptorBufferInfo filter_camera = vk_exec_uniform_descriptor(ex, GFX_STAGE_FS, 4, 19 * 16);
-    samp_par sampler;
-    int samplers = rt03_clamped_sampler(texture, &sampler) &&
-                   sampler.magf == NVN_MAG_FILTER_LINEAR && (sampler.minf & 1) && t->levels == 1;
-    static const int slots[] = {4, 5, 18, 1};
-    for (unsigned i = 0; samplers && i < sizeof slots / sizeof slots[0]; i++)
-        samplers = rt03_clamped_sampler(ex->tex[nvn_stage(GFX_STAGE_FS)][slots[i]], &sampler);
+    int samplers = rt03_clamped_sampler(&sunlight_sampler) && sunlight_sampler.magf == NVN_MAG_FILTER_LINEAR &&
+                   (sunlight_sampler.minf & 1) && t->levels == 1 && depth && guides[0] && guides[1] && guides[2];
+    for (unsigned i = 0; samplers && i < sizeof inputs / sizeof inputs[0]; i++)
+        samplers = rt03_clamped_sampler(&inputs[i]);
     const uint8_t *fragment_camera = vk_exec_bound_uniform(ex, GFX_STAGE_FS, 4, 19 * 16, 1);
     int grid = fragment_camera && !memcmp(fragment_camera + 18 * 16, dims, sizeof dims);
     if (!depth || depth->image != rt03_frame.linear || !guides[0] || !guides[1] || !guides[2] ||
@@ -952,14 +1621,23 @@ VkImageView vk_rt03_sun_view(VkExec *ex, uint64_t texture, const VkPipeState *st
     memcpy(rt03_frame.guides, guides, sizeof guides);
     rt03_frame.filter_lighting = lighting;
     rt03_frame.filter_camera = filter_camera;
+    if (!vk_rt05_shadows) {
+        rt03_frame.material = ex->depth;
+        rt03_frame.sampled++;
+    }
+    return rt03_frame.shadow;
+}
+
+void vk_dump_rt05_composite_drawn(const VkExec *ex) {
+    if (!vk_rt03_ready || ex->fence != rt03_frame.fence) return;
     rt03_frame.material = ex->depth;
     rt03_frame.sampled++;
-    return rt03_frame.shadow;
 }
 
 VkImageView vk_rt03_contact(const VkExec *ex, const VkExecJob *job, VkRt03Contact *contact) {
     const float *c4 = rt03_frame.c4;
     if (!rt03_frame.material.img || ex->fence != rt03_frame.fence || job->scene.image != rt03_frame.scene ||
+        !rt03_scene_view(&job->scene) ||
         job->depth.image != rt03_frame.linear || job->sun.image != rt03_frame.raster ||
         job->pc[0] != c4[7 * 4] || job->pc[1] != c4[8 * 4 + 1] ||
         job->pc[2] != c4[14 * 4 + 1] || job->pc[15] != c4[14 * 4])
@@ -977,16 +1655,31 @@ VkImageView vk_rt03_contact(const VkExec *ex, const VkExecJob *job, VkRt03Contac
                                                 VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0);
         if (!contact->guides[i]) return VK_NULL_HANDLE;
     }
+    if (vk_rt05_shadows && !vk_sun_contact_coverage(contact)) return VK_NULL_HANDLE;
     contact->lighting = rt03_frame.filter_lighting;
     contact->camera = rt03_frame.filter_camera;
     return vk_sun_shadow_status();
 }
 
-void vk_dump_draw(VkExec *ex, const VkPipeState *s, VkPipeline p, const VkPipeInfo *info) {
+void vk_dump_draw(VkExec *ex, const VkPipeState *s, VkPipeline p, const VkPipeInfo *info, VkViewport viewport,
+                  const p_draw_idx *verified_packet, int measured_replacement) {
     plat_mutex_lock(&rec_lock);
     if (!active()) goto out;
     pass_draws++;
-    if (rt03_capture && vk_dump_geometry_active()) rt03_lighting_draw(ex, s);
+    if (rt03_capture && vk_dump_geometry_active()) {
+        if (vk_rt05_shadows && (rt03_frame.raster || rt03_frame.device)) {
+            // A resumed G-buffer pass can keep producing the published depth pair.
+            int gbuffer_depth_update = !rt03_frame.raster && rt03_gbuffer(ex) && ex->color[5].image == rt03_frame.scene &&
+                ex->depth.image == rt03_frame.device && ex->color[7].image == rt03_frame.linear &&
+                !ex->depth.level && !ex->depth.base_layer && ex->depth.samples == 1 && ex->depth.layers == 1 &&
+                !ex->color[7].level && !ex->color[7].base_layer && ex->color[7].samples == 1 && ex->color[7].layers == 1 &&
+                s->ds.dt && s->fs && (vk_pipeline_target_wmask(s, 7) & 1) &&
+                !(s->color.blend_en & (1u << 7)) && s->color.logic_op == NVN_LOGIC_OP_COPY &&
+                (s->ds.dw || rt05_linear_depth_producer(s));
+            rt05_draw_writes(ex, s, gbuffer_depth_update, viewport, measured_replacement);
+        }
+        rt03_lighting_draw(ex, s, viewport, verified_packet);
+    }
     if (vk_rt03_timing) goto out;
     uint64_t th = bindings_hash(ex, info);
     for (int i = 0; i < nents; i++)
@@ -1092,7 +1785,10 @@ out:
 }
 
 void vk_dump_dispatch(VkExec *ex, const GfxShader *cs, VkPipeline p, const VkPipeInfo *info, const p_dispatch *d) {
-    if (vk_rt03_timing) return;
+    if (vk_rt03_timing) {
+        if (vk_rt05_shadows) rt03_frame.class_token = 0, rt03_frame.classes = NULL;
+        return;
+    }
     (void)p;
     plat_mutex_lock(&rec_lock);
     if (!active()) goto out;
@@ -1208,15 +1904,27 @@ static unsigned capture_times(const char *value, int64_t *times, unsigned limit)
     return 0;
 }
 
-void vk_dump_init(void) {
+void vk_dump_init(int before_guest) {
+    const char *burst = cfg_get("TOTK_DUMP_RT05");
+    int requested = burst && *burst;
+    if (before_guest != requested || (!before_guest && rt05_burst)) return;
+    if (before_guest && (!rt05_mode() || (rt_config()->gpu && !strcmp(rt_config()->gpu, "null")) || !vk_init()))
+        return;
     const char *d = cfg_get("TOTK_DUMP_DIR");
     const char *shadow = cfg_get("TOTK_DUMP_RT03");
     const char *dynamic = cfg_get("TOTK_DUMP_RT04");
-    const char *geometry = dynamic && *dynamic ? dynamic :
+    rt05_burst = requested;
+    if (rt05_burst) {
+        vk_rt05_shadows = rt05_mode();
+        if (!vk_rt05_shadows) return;
+        const char *debug = cfg_get("TOTK_RT05_DEBUG");
+        vk_rt05_debug = debug && !strcmp(debug, "1");
+    }
+    const char *geometry = rt05_burst ? burst : dynamic && *dynamic ? dynamic :
                            shadow && *shadow ? shadow : cfg_get("TOTK_DUMP_RT02");
     if (geometry && *geometry) {
-        int rt04 = dynamic && *dynamic;
-        rt04_steps = capture_times(geometry, rt04_times, rt04 ? sizeof rt04_times / sizeof *rt04_times : 1);
+        int rt04 = rt05_burst || (dynamic && *dynamic);
+        rt04_steps = capture_times(geometry, rt04_times, rt04 && !rt05_burst ? sizeof rt04_times / sizeof *rt04_times : 1);
         if (!rt04_steps)
             rt_log("rt02 capture: specify 1 to 3600000 world milliseconds");
         else if (rt04_steps > 1 && !(cfg_get("TOTK_RT03_TIMING") && cfg_bool("TOTK_RT03_TIMING")))
@@ -1228,8 +1936,9 @@ void vk_dump_init(void) {
             geometry_world_us = rt04_times[0];
             vk_rt04_capture = rt04;
             vk_rt04_tracking = rt04_steps > 1;
+            if (rt05_burst) rt04_steps = RT05_FRAMES;
             int timing = cfg_get("TOTK_RT03_TIMING") && cfg_bool("TOTK_RT03_TIMING");
-            const char *probe = rt04 && !timing ? cfg_get("TOTK_RT04_PROBE_INDICES") : NULL;
+            const char *probe = rt04 && !rt05_burst && !timing ? cfg_get("TOTK_RT04_PROBE_INDICES") : NULL;
             if (probe && *probe) {
                 char *end;
                 unsigned long count = strtoul(probe, &end, 10);
@@ -1237,20 +1946,24 @@ void vk_dump_init(void) {
             }
             rt03_capture = vk_rt04_capture || (shadow && *shadow);
             const char *apply = vk_rt04_capture ? "TOTK_RT04_SHADOWS" : "TOTK_RT03_SHADOWS";
-            rt03_shadows = vk_rt04_probe_indices || (rt03_capture && cfg_get(apply) && cfg_bool(apply));
+            rt03_shadows = rt05_burst || vk_rt04_probe_indices || (rt03_capture && cfg_get(apply) && cfg_bool(apply));
         }
     }
-    if (((dynamic && *dynamic) || (shadow && *shadow)) && !rt03_capture) return;
+    if ((rt05_burst || (dynamic && *dynamic) || (shadow && *shadow)) && !rt03_capture) return;
     const char *e = cfg_get("TOTK_DUMP");
     dump_frame = geometry_world_us ? UINT64_MAX : e && *e ? strtoull(e, NULL, 10) : 0;
     if (!dump_frame) return;
-    if (rt03_capture && cfg_get("TOTK_RT03_TIMING") && cfg_bool("TOTK_RT03_TIMING")) {
+    if (rt05_burst || (rt03_capture && cfg_get("TOTK_RT03_TIMING") && cfg_bool("TOTK_RT03_TIMING"))) {
         if (!rt03_shadows) return;
+        // RT05 reaches this initialization before guest startup, while no game textures are resident.
+        uint64_t started = rt05_burst ? plat_now_ms() : 0;
         if (!vk_sun_shadow_prepare() || !vk_scene_capture_allocate(1)) {
             rt_log("rt03: timing run could not reserve the shadow resources");
             vk_sun_shadow_release();
             return;
         }
+        if (rt05_burst) rt_log("rt05: shadow resources ready before guest startup in %llu ms",
+                               (unsigned long long)(plat_now_ms() - started));
         vk_rt03_timing = 1;
         return;
     }
@@ -1315,8 +2028,18 @@ void vk_dump_present(uint64_t frame) {
             dump_frame = frame + 1;
             if (vk_rt03_timing) vk_dump_armed = 1;
         }
-        // Sample pipeline states across the approach without arming the draw diagnostics.
-        vk_rt03_warm = vk_rt03_timing && world_us > 0 && geometry_world_us - world_us > 50000 && !(frame & 31);
+        // Warm RT05's capture variants near the requested scene, after unrelated load-time pipeline work.
+        int64_t remaining = geometry_world_us - world_us;
+        vk_rt03_warm = vk_rt03_timing && world_us > 0 && remaining > 50000 && !(frame & 31) &&
+                       (!rt05_burst || (remaining <= 2000000 && rt05_mode() && vk_scene_capture_supported()));
+        if (rt05_burst && vk_rt03_warm) {
+            static int reported;
+            if (!reported) {
+                rt_log("rt05: first pipeline warmup after present %llu, world %lld us",
+                       (unsigned long long)frame, (long long)world_us);
+                reported = 1;
+            }
+        }
     }
     if (frame != dump_frame) return;
     plat_mutex_lock(&rec_lock);
@@ -1324,6 +2047,18 @@ void vk_dump_present(uint64_t frame) {
     plat_mutex_unlock(&rec_lock);
     if (vk_rt03_timing) {
         vk_rt03_ready = vk_dump_armed = 0;
+        if (rt05_burst && ++rt04_step < rt04_steps) {
+            // RT04 owns one host-written caster arena. Its last reader must retire before the next scene records.
+            if (vk_sync_fence_wait(vk_sync_issued(), UINT64_MAX)) {
+                vk_scene_capture_reset();
+                geometry_started = finished = seq = 0;
+                dump_frame = frame + 1;
+                rt03_frame = (typeof(rt03_frame)){0};
+                rt03_light = (typeof(rt03_light)){0};
+                vk_dump_armed = 1;
+                return;
+            }
+        }
         if (vk_rt04_tracking && ++rt04_step < rt04_steps) {
             rt04_previous_fence = vk_sync_issued();
             geometry_world_us = rt04_times[rt04_step];

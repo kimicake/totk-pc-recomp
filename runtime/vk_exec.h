@@ -292,7 +292,6 @@ void vk_exec_frame_log(const tex_t *presented, uint64_t frame);
 // images are copied out and written as PNGs to TOTK_DUMP_DIR (default "dump"), with passes.txt (targets, pipelines,
 // textures, samplers) and images.txt (per image value statistics). The hooks run only when vk_dump_armed is set.
 extern int vk_dump_armed;
-void vk_dump_init(void);                 // reads the environment; vk_exec_record's first call
 void vk_dump_pass_end(VkExec *ex);       // after vkCmdEndRendering
 void vk_dump_geometry_prepare(void);
 int vk_dump_geometry_active(void);
@@ -340,32 +339,57 @@ void vk_sun_shadow_save_mode(const char *directory);
 VkImageView vk_sun_shadow_record(VkExec *ex, const VkSunCaster *caster, uint32_t draws, uint32_t triangles,
                                 uint32_t opaque, const VkDescriptorImageInfo *opacity, const VkSunRigid *rigid,
                                 VkBuffer feedback, VkDeviceSize feedback_bytes, const float eye[4], const VkSunReceiverParams *params,
-                                const VkTexImage *device, const VkTexImage *linear, const VkTexImage *light);
+                                const VkTexImage *device, const VkTexImage *linear, const VkTexImage *light, VkImageView classes, VkImage scene_image);
 VkImage vk_sun_shadow_image(int status);
 VkImage vk_sun_cutout_image(void);
+VkImage vk_sun_debug_image(void);
+enum { VK_RT05_COVERAGE_WIDTH = 1600, VK_RT05_COVERAGE_HEIGHT = 896, VK_RT05_COVERAGE_BINDING = 14 };
+enum { VK_RT05_COVERED = 1, VK_RT05_REPLACED = 2, VK_RT05_UNVERIFIED_CLASS = 4, VK_RT05_UNVERIFIED_DEPTH = 8, VK_RT05_CLASS_MODULATION = 9 };
+#define VK_RT05_EMPTY_COVERAGE UINT32_C(0xfffffffc)
+const GfxShader *vk_rt05_coverage_shader(const GfxShader *fs, int *kind);
+const GfxShader *vk_rt05_class_shader(const GfxShader *fs, int kind);
+int vk_rt05_class_write(const VkExec *ex, const VkPipeState *state);
+void vk_dump_rt05_class_begin(VkExec *ex);
+int vk_dump_rt05_class_mask_ready(const VkExec *ex);
+int vk_rt05_coverage_warm(void);
+int vk_rt05_scene_mask_pending(const VkExec *ex);
+int vk_rt05_replaces_rgb(const VkPipeState *state, unsigned target, uint32_t mask);
+VkDescriptorBufferInfo vk_sun_composite_mask(void);
+int vk_sun_composite_ready(const VkExec *ex);
+VkQueryPool vk_sun_composite_query(void);
 VkImageView vk_sun_shadow_status(void);
 int vk_sun_shadow_reset(void);
 void vk_sun_shadow_release(void);
 void vk_scene_capture_reset(void);
 VkImageView vk_scene_capture_sun(VkExec *ex, const float *c4, const VkTexImage *device,
-                                 const VkTexImage *linear, const VkTexImage *light);
+                                 const VkTexImage *linear, const VkTexImage *light, VkImageView classes, VkImage scene_image);
 extern int vk_rt03_ready, vk_rt03_timing, vk_rt03_warm;
 extern int vk_rt04_capture, vk_rt04_tracking;
+extern int vk_rt05_shadows, vk_rt05_debug;
+int vk_dump_rt05_pending(void);
 extern unsigned vk_rt04_probe_indices;
 enum { VK_SUN_DEBUG_CUTOUT = 1, VK_SUN_DEBUG_MOTION = 2 };
 int vk_rt03_sun_pending(const VkExec *ex, const VkPipeState *state);
-VkImageView vk_rt03_sun_view(VkExec *ex, uint64_t texture, const VkPipeState *state, VkViewport viewport);
+VkImageView vk_rt03_sun_view(VkExec *ex, uint64_t texture, const VkPipeState *state, VkViewport viewport,
+                             const p_draw_idx *indexed);
+void vk_dump_rt05_composite_drawn(const VkExec *ex);
+void vk_dump_rt05_class_drawn(const VkExec *ex, const VkPipeState *state, int tracked);
 typedef struct {
     VkImageView material, guides[3];   // half depth, half normal guide, full normal
-    VkDescriptorBufferInfo lighting, camera;
+    VkDescriptorBufferInfo lighting, camera, coverage;
 } VkRt03Contact;
+int vk_sun_contact_coverage(VkRt03Contact *contact);
 VkImageView vk_rt03_contact(const VkExec *ex, const VkExecJob *job, VkRt03Contact *contact);
 VkDescriptorBufferInfo vk_exec_zero_uniform(uint64_t bytes);
-const VkTexImage *vk_exec_bound_sampled_locked(VkExec *ex, int stage, int slot, VkDescriptorImageInfo *out);
+// Reports the effective NVN component selectors of the actual descriptor, packed one byte per channel.
+const VkTexImage *vk_exec_bound_sampled_locked(VkExec *ex, int stage, int slot, VkDescriptorImageInfo *out,
+                                               uint32_t *mapping);
 VkDescriptorBufferInfo vk_exec_uniform_descriptor(VkExec *ex, int gfx_stage, int slot, uint64_t bytes);
 const uint8_t *vk_exec_bound_uniform(VkExec *ex, int gfx_stage, int slot, uint64_t bytes, int allow_scratch);
-void vk_dump_draw(VkExec *ex, const VkPipeState *s, VkPipeline p, const VkPipeInfo *info);   // after a draw's binds
+void vk_dump_draw(VkExec *ex, const VkPipeState *s, VkPipeline p, const VkPipeInfo *info, VkViewport viewport,
+                  const p_draw_idx *verified_packet, int measured_replacement);
 void vk_dump_dispatch(VkExec *ex, const GfxShader *cs, VkPipeline p, const VkPipeInfo *info, const p_dispatch *d);
+void vk_dump_rt05_image_write(const VkExec *ex, const VkTexImage *image);
 void vk_dump_copy(VkExec *ex, uint32_t op, const void *payload);   // before a copy or texture clear is replayed
 void vk_dump_present(uint64_t frame);    // vk_be_present: waits for the dump frame's copies and closes the logs
 
