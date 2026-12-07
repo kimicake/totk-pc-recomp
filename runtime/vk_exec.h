@@ -368,7 +368,9 @@ extern int vk_rt04_capture, vk_rt04_tracking;
 extern int vk_rt05_shadows, vk_rt05_debug;
 int vk_dump_rt05_pending(void);
 extern unsigned vk_rt04_probe_indices;
-enum { VK_SUN_DEBUG_CUTOUT = 1, VK_SUN_DEBUG_MOTION = 2 };
+extern int vk_rt06_ambient;
+enum { VK_SUN_DEBUG_CUTOUT = 1, VK_SUN_DEBUG_MOTION = 2, VK_SUN_DEBUG_AMBIENT = 32 };
+VkImage vk_sun_raw_image(void);
 int vk_rt03_sun_pending(const VkExec *ex, const VkPipeState *state);
 VkImageView vk_rt03_sun_view(VkExec *ex, uint64_t texture, const VkPipeState *state, VkViewport viewport,
                              const p_draw_idx *indexed);

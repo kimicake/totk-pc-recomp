@@ -1028,7 +1028,7 @@ static void sun_reconstruct(RayProbe *p, const SunFrame *now, const VkDescriptor
     SunReprojection motion = sun_reprojection(&sunlight.previous, now, sunlight.sampled);
     int continuous = motion.previous_projection[2] != 0;
     if (vk_rt05_shadows == 2) motion.previous_projection[2] = -1.f;
-    motion.previous_projection[3] = classes != VK_NULL_HANDLE;
+    motion.previous_projection[3] = (classes != VK_NULL_HANDLE) + (vk_rt06_ambient ? 2 : 0);
 
     const VkDescriptorImageInfo images[] = {
         {sunlight.sampler, sunlight.view[3], VK_IMAGE_LAYOUT_GENERAL}, *linear_view,
@@ -1063,8 +1063,9 @@ static void sun_reconstruct(RayProbe *p, const SunFrame *now, const VkDescriptor
     sunlight.push(p->cb, VK_PIPELINE_BIND_POINT_COMPUTE, sunlight.reconstruction.layout, 0, 10, writes);
     vkCmdPushConstants(p->cb, sunlight.reconstruction.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof motion, &motion);
     vkCmdDispatch(p->cb, SUN_WIDTH / 8, SUN_HEIGHT / 8, 1);
-    rt_log("rt05: frame %llu world %lld us, %s, class %u, history %s", (unsigned long long)now->frame,
-           (long long)now->world_us, vk_rt05_shadows == 2 ? "64 spp" : "1 spp", classes != VK_NULL_HANDLE,
+    rt_log("%s: frame %llu world %lld us, %s, class %u, history %s", vk_rt06_ambient ? "rt06" : "rt05",
+           (unsigned long long)now->frame, (long long)now->world_us,
+           vk_rt06_ambient ? "8 spp" : vk_rt05_shadows == 2 ? "64 spp" : "1 spp", classes != VK_NULL_HANDLE,
            continuous ? "continuous" : "reset");
     if (vk_rt05_debug) rt_log("rt05: camera context %d, level %#llx, configuration %u", now->camera_mode,
                              (unsigned long long)now->level, now->config);
@@ -1101,7 +1102,8 @@ static void sun_composite_results(VkDevice device) {
         if (vkGetQueryPoolResults(device, sunlight.coverage, 0, 1, sizeof samples, &samples, sizeof samples,
                                   VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
             sunlight.sampled = samples != 0;
-        rt_log("rt05: frame %llu GPU coverage %u of 1 composites",
+        rt_log(vk_rt06_ambient ? "rt06: frame %llu GPU coverage %u of 1 composites" :
+                                 "rt05: frame %llu GPU coverage %u of 1 composites",
                (unsigned long long)sunlight.previous.frame, (unsigned)sunlight.sampled);
     }
     sunlight.coverage_pending = 0;
@@ -1109,6 +1111,10 @@ static void sun_composite_results(VkDevice device) {
 
 VkImage vk_sun_debug_image(void) {
     return sunlight.dispatched ? sunlight.image[4] : VK_NULL_HANDLE;
+}
+
+VkImage vk_sun_raw_image(void) {
+    return sunlight.dispatched ? sunlight.image[3] : VK_NULL_HANDLE;
 }
 
 VkImageView vk_sun_shadow_record(VkExec *ex, const VkSunCaster *caster, uint32_t draws, uint32_t triangles,
@@ -1299,10 +1305,12 @@ int vk_sun_shadow_reset(void) {
     if (sunlight.dispatched && p->timestamps &&
         vkGetQueryPoolResults(d, p->timestamps, 0, count, sizeof tick, tick, sizeof *tick, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
         double to_ms = p->ctx->props.limits.timestampPeriod / 1e6;
-        rt_log("rt03: GPU geometry decode and build %.3f ms, sun trace %.3f ms",
+        rt_log(vk_rt06_ambient ? "rt06: GPU geometry decode and build %.3f ms, ambient trace %.3f ms" :
+                                 "rt03: GPU geometry decode and build %.3f ms, sun trace %.3f ms",
                ((tick[1] - tick[0]) & p->timestamp_mask) * to_ms, ((tick[2] - tick[1]) & p->timestamp_mask) * to_ms);
         if (count == 4)
-            rt_log("rt05: GPU filter %.3f ms", ((tick[3] - tick[2]) & p->timestamp_mask) * to_ms);
+            rt_log("%s: GPU filter %.3f ms", vk_rt06_ambient ? "rt06" : "rt05",
+                   ((tick[3] - tick[2]) & p->timestamp_mask) * to_ms);
     }
     int current = 0;
     if (sunlight.rigid_action) {

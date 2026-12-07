@@ -604,6 +604,7 @@ VkImageView vk_scene_capture_sun(VkExec *ex, const float *c4, const VkTexImage *
         uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
         params.debug |= 4u | (vk_rt05_shadows == 2 ? 8u : 0u) | ((unsigned)(frame & 63) << 8);
         if (vk_rt05_shadows == 1 && vk_rt05_debug) params.debug |= 16u;
+        if (vk_rt06_ambient) params.debug |= VK_SUN_DEBUG_AMBIENT;
     }
     // Rays with no verified hit keep the raster visibility.
     if (omitted) rt_log("rt03: %u over-budget draws omitted from the bounded caster set", omitted);

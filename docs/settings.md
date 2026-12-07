@@ -87,6 +87,11 @@ RT05 uses `TOTK_DUMP_RT05=<world milliseconds>` to select 16 consecutive frames 
 Set `TOTK_RT05_SHADOWS=1` for one-ray reconstruction or `2` for its 64-ray reference. Set `TOTK_RT05_DEBUG=1`
 to export each frame's inspection channels. See the [RT05 stage](ray-tracing/stages/RT05-reconstruction.md).
 
+RT06 uses `TOTK_DUMP_RT06=<world milliseconds>` to select an ambient-visibility burst on the same
+replay setup. Set `TOTK_RT06_DEBUG=1` to export the raw and reconstructed signals. See the
+[RT06 stage](ray-tracing/stages/RT06-ambient-occlusion.md).
+
+
 ## Automated tests and test hooks
 
 | Setting | What it does | Effect of changing it | Safety |

@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <stdexcept>
 #include <vector>
 
@@ -72,7 +73,7 @@ struct Fixture {
         return b;
     }
 
-    Fixture() {
+    Fixture(const uint32_t *code = sun_reconstruct_spv, size_t code_bytes = sizeof sun_reconstruct_spv) {
         using I = vk::ImageUsageFlagBits;
         using B = vk::BufferUsageFlagBits;
         using T = vk::DescriptorType;
@@ -134,7 +135,7 @@ struct Fixture {
         set = device->allocateDescriptorSets({*descriptors, 1, &*bindings}).front();
         vk::PushConstantRange push(vk::ShaderStageFlagBits::eCompute, 0, sizeof(Camera));
         layout = device->createPipelineLayoutUnique({{}, 1, &*bindings, 1, &push});
-        auto module = device->createShaderModuleUnique({{}, sizeof sun_reconstruct_spv, sun_reconstruct_spv});
+        auto module = device->createShaderModuleUnique({{}, code_bytes, code});
         vk::PipelineShaderStageCreateInfo stage({}, vk::ShaderStageFlagBits::eCompute, *module, "main");
         pipeline = device->createComputePipelineUnique(nullptr, {{}, stage, *layout}).value;
         pool = device->createCommandPoolUnique({vk::CommandPoolCreateFlagBits::eResetCommandBuffer, family});
@@ -158,6 +159,7 @@ struct Fixture {
         std::memcpy(map + images[2].offset, classes.data(), sizeof classes);
         for (int i = 0; i < N; ++i) {
             Pixel rgb{13, 27, 91, std::min(raw[i][1], raw[i][2])};
+            if (camera.mode[3] >= 2) rgb = {raw[i][2], 27, 91, 159};
             std::memcpy(map + images[3].offset + 4 * i, rgb.data(), 4);
         }
         for (unsigned i = 0; i < 6; ++i) {
@@ -439,8 +441,128 @@ static void resets(Fixture &gpu) {
     std::puts("RT05 reset, spatial fallback, reveal, class, normal, bounds, reference and invalid-ray checks passed");
 }
 
-int main() {
+static void ambient(Fixture &gpu) {
+    Scene scene;
+    scene.camera.mode[3] = 3;
+    scene.raw.fill({255, 64, 223, 70});
+    auto step = [&] {
+        gpu.dispatch(scene.raw, scene.depth, scene.classes, scene.camera);
+        const auto light = gpu.result(3);
+        const auto filtered = gpu.result(4);
+        for (int i = 0; i < N; ++i) {
+            const auto p = light[i];
+            require(p[0] == (filtered[i][0] == 255 ? std::min(scene.raw[i][2], filtered[i][1]) : scene.raw[i][2]),
+                    "RT06 did not preserve the ambient lower envelope");
+            require(p[1] == 27 && p[2] == 91 && p[3] == 159, "RT06 changed a native non-ambient channel");
+        }
+        return gpu.result(5);
+    };
+    auto fixed = step();
+    scene.camera.mode[2] = 1;
+    scene.camera.previous[0][3] = PIXEL_WIDTH;
+    auto panned = step();
+    for (int y = 0; y < H; ++y) {
+        require(panned[y * W + W - 2][1] > 0, "RT06 lost a stable contact during pan");
+        require(!panned[y * W + W - 1][1], "RT06 reused out-of-view history");
+        require(panned[y * W + W - 1][3] == fixed[y * W + W - 1][3], "RT06 lost contact at the screen edge");
+    }
+    scene.camera.previous[0][3] = 0;
+    constexpr int centre = N / 2;
+    scene.camera.mode[2] = 0;
+    scene.raw.fill({255, 248, 255, 151});
+    step();
+    scene.camera.mode[2] = 1;
+    scene.raw[centre][3] = 51;
+    const auto tangent = step();
+    std::printf("RT06 stable 248/255 visibility with nearest hit 151 to 51: history %u/255\n", tangent[centre][1]);
+
+    scene.camera.mode[2] = 0;
+    scene.raw.fill({255, 198, 255, 41});
+    step();
+    scene.camera.mode[2] = 1;
+    for (int i = 0; i < 15; ++i) step();
+    scene.raw[centre][1] = 222;
+    const auto partial = step();
+    scene.camera.mode[2] = 0;
+    const auto current = step();
+    std::printf("RT06 partial reveal with nearest hit 41: filtered %u, current spatial %u, history %u/255\n",
+                partial[centre][3], current[centre][3], partial[centre][1]);
+    require(tangent[centre][1] > 0 && tangent[centre][3] == 248, "distance-only change rejected stable ambient history");
+    require(!partial[centre][1] && partial[centre][3] == current[centre][3],
+            "a partial blocker reveal retained dark ambient history");
+
+    // Neighboring blockers can clear while the center trace remains the same.
+    scene.camera.mode[2] = 0;
+    scene.raw.fill({255, 198, 255, 41});
+    step();
+    scene.camera.mode[2] = 1;
+    for (int i = 0; i < 15; ++i) step();
+    for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x)
+            if (x || y) scene.raw[centre + y * W + x][1] = 255;
+    const auto adjacent = step();
+    scene.camera.mode[2] = 0;
+    const auto adjacent_current = step();
+    std::printf("RT06 neighbor-only reveal at center 198/255: filtered %u, current spatial %u, history %u/255\n",
+                adjacent[centre][3], adjacent_current[centre][3], adjacent[centre][1]);
+    require(adjacent_current[centre][3] == 232 && adjacent[centre][1] == 0 &&
+            adjacent[centre][3] == adjacent_current[centre][3],
+            "a neighbor-only reveal retained dark ambient history");
+    scene.camera.mode[2] = 1;
+    require(step()[centre][1] > 0, "an unchanged ambient neighborhood rejected stable history");
+    scene.raw.fill({255, 198, 255, 41});
+    const auto adjacent_darkened = step();
+    require(adjacent_darkened[centre][1] == 0 && adjacent_darkened[centre][3] == 198,
+            "a neighbor-only blocker appearance retained light ambient history");
+
+    scene.raw.fill({255, 255, 223, 255});
+    const auto reveal = step();
+    for (auto p : reveal)
+        require(p[1] == 0 && p[3] == 255, "RT06 retained occlusion after a reveal");
+
+    scene.raw.fill({255, 64, 223, 70});
+    scene.camera.mode[3] = 2;
+    step();
+    for (auto p : gpu.result(3)) require(p[0] == 223, "RT06 changed ambient without provenance");
+    scene.camera.mode[3] = 3;
+    scene.classes.fill({0, 125, 0, 0});
+    step();
+    for (auto p : gpu.result(3)) require(p[0] == 223, "RT06 changed unclassified ambient");
+    std::puts("RT06 ambient channel, pan, screen edge, reveal and raster fallback checks passed");
+}
+
+static void ambient_direction_probe(const char *file) {
+    std::ifstream shader(file, std::ios::binary | std::ios::ate);
+    const auto bytes = shader.tellg();
+    require(bytes > 0 && bytes % sizeof(uint32_t) == 0, "invalid ambient probe shader size");
+    std::vector<uint32_t> words(static_cast<size_t>(bytes) / sizeof(uint32_t));
+    shader.seekg(0);
+    require(bool(shader.read(reinterpret_cast<char *>(words.data()), bytes)), "cannot read ambient probe shader");
+    Fixture gpu(words.data(), static_cast<size_t>(bytes));
+    Scene scene;
+    scene.camera.world[0] = {1e-5f, 1, 2e-5f, 0};
+    scene.camera.world[1] = {2e-5f, 1, 1e-5f, 0};
+    constexpr float y = .5f / 8;
+    const float lateral = std::sqrt(1 - y * y);
+    scene.camera.world[2] = {-y - 1e-5f * lateral, lateral - 1e-5f * y, 0, 0};
+    scene.camera.previous[0] = {-y + 1e-5f * lateral, lateral + 1e-5f * y, 0, 0};
+    gpu.dispatch(scene.raw, scene.depth, scene.classes, scene.camera);
+    const auto pixels = gpu.result(3);
+    require(pixels[0][0] < 255 && pixels[0][1] != 0, "off-camera contact missing from pan fixture");
+    require(pixels[0] == pixels[1], "ambient ray directions changed a stationary contact during pan");
+    require(pixels[2][0] == pixels[3][0] && pixels[3][2] < pixels[2][2],
+            "near-tangent blocker changed lighting or did not change the raw nearest hit");
+    std::printf("RT06 production ray directions on the GPU: both pan normals give %u/255 visibility\n", pixels[0][0]);
+    std::printf("RT06 GPU tangent crossing: visibility %u/255, nearest hit %u to %u/255\n",
+                pixels[2][0], pixels[2][2], pixels[3][2]);
+}
+
+int main(int argc, char **argv) {
     try {
+        if (argc == 2) {
+            ambient_direction_probe(argv[1]);
+            return 0;
+        }
         Fixture gpu;
         sequence(gpu, "stationary", 0, 0);
         sequence(gpu, "camera pan", .125f, 0);
@@ -450,6 +572,7 @@ int main() {
         moving_contact(gpu, 24, 2.1f, 16);
         translated_witness(gpu);
         resets(gpu);
+        ambient(gpu);
     } catch (const std::exception &e) {
         std::fprintf(stderr, "RT05 fixture failed: %s\n", e.what());
         return 1;

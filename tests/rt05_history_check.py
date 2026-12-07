@@ -29,7 +29,7 @@ static int rt03_shadows = 1, rt03_capture = 1, pass_draws;
 #define active() 1
 #define plat_mutex_lock(...) ((void)0)
 #define plat_mutex_unlock(...) ((void)0)
-int vk_dump_armed = 1, vk_rt05_shadows = 1, vk_rt03_ready;
+int vk_dump_armed = 1, vk_rt05_shadows = 1, vk_rt03_ready, vk_rt06_ambient;
 static int vk_rt04_probe_indices_test;
 #define vk_rt04_probe_indices vk_rt04_probe_indices_test
 static VkTexImage ids, unrelated;
@@ -683,6 +683,9 @@ static void composite(void) {
                                      .pc={[4]=-1.f}};
         VkRt03Contact contact={0};
         assert(!!vk_rt03_contact(&ex,&contact_job,&contact)==applied);
+        vk_rt06_ambient = 1;
+        assert(!vk_rt03_contact(&ex,&contact_job,&contact));
+        vk_rt06_ambient = 0;
         if (applied) {
             assert(contact.coverage.buffer==sunlight.contact_coverage.handle &&
                    contact.coverage.range==(1u + VK_RT05_COVERAGE_WIDTH * VK_RT05_COVERAGE_HEIGHT) * sizeof(uint32_t));

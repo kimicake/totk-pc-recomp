@@ -286,16 +286,20 @@ static uint64_t dump_frame = 12, log_from;
 static int64_t geometry_world_us = 6000000, rt04_times[8];
 static unsigned rt04_step, rt04_steps;
 static uint64_t rt04_previous_fence, issued, done;
-static int vk_rt04_tracking, resets, rt05_burst, vk_rt05_shadows, mode;
-static int rt05_mode(void) { return mode; }
+static int vk_rt04_tracking, resets, rt05_burst, vk_rt05_shadows, vk_rt06_ambient, mode;
+static int rt05_mode(void) { return vk_rt06_ambient ? 1 : mode; }
 #include <string.h>
-static const char *request;
+static const char *request, *ambient_request;
 static struct { const char *gpu; } config;
 #define rt_config() (&config)
 static int routed, device_starts, boot_setup, fail_arena, fail_sun, releases;
 static uint64_t plat_now_ms(void) { return 0; }
 static int vk_init(void) { device_starts++; return 1; }
-#define cfg_get(name) (strcmp((name), "TOTK_DUMP_RT05") ? "1" : request)
+static const char *cfg_get(const char *name) {
+    if (!strcmp(name, "TOTK_DUMP_RT05")) return request;
+    if (!strcmp(name, "TOTK_DUMP_RT06")) return ambient_request;
+    return "1";
+}
 #define cfg_bool(name) 1
 static int vk_sync_fence_wait(uint64_t value, uint64_t timeout) {
     assert(value == issued && timeout == UINT64_MAX); done = value; return 1;
@@ -442,6 +446,17 @@ int main(void) {
     assert(sun_prepares == previous_sun + 1 && allocations == before + 1);
     vk_dump_present(16);
     assert(dump_frame == 17 && geometry_started == 0 && rt04_step == 3);
+
+    rt05_burst = mode = 0;
+    ambient_request = "6700";
+    route(0); // The replay path cannot initialize an RT06 burst.
+    assert(!vk_rt06_ambient && routed == 2);
+    route(1);
+    assert(vk_rt06_ambient && routed == 3 && device_starts == 2);
+    request = "26000"; // An explicit sunlight burst takes priority.
+    mode = 1;
+    route(1);
+    assert(!vk_rt06_ambient && routed == 4 && device_starts == 3);
 
     return 0;
 }

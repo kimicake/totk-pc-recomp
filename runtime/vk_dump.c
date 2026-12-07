@@ -51,6 +51,7 @@ static int rt03_capture, rt03_shadows;
 int vk_rt03_ready, vk_rt03_timing, vk_rt03_warm;
 int vk_rt04_capture, vk_rt04_tracking;
 int vk_rt05_shadows, vk_rt05_debug;
+int vk_rt06_ambient;
 static int rt05_burst;
 #define RT05_FRAMES 16
 unsigned vk_rt04_probe_indices;
@@ -334,7 +335,7 @@ static const char *copy_region(VkExec *ex, VkImage image, VkFormat vf, VkImageAs
     }
     j->map = info.pMappedData, j->bytes = bytes, j->f = f, j->w = w, j->h = h, j->d = d;
     // A completion job can outlive the replay frame that queued it.
-    j->raw_only = vk_rt05_debug && !strncmp(name, "rt05-", 5);
+    j->raw_only = vk_rt05_debug && (!strncmp(name, "rt05-", 5) || !strncmp(name, "rt06-", 5));
     j->raw = j->raw_only || (vk_dump_geometry_active() && d == 1 &&
              (((f->vk == VK_FORMAT_D32_SFLOAT || f->vk == VK_FORMAT_R32_SFLOAT) && w == 1600 && h == 896) ||
               (rt03_shadows && (!strcmp(name, "rt03-raster-light") || !strcmp(name, "rt03-corrected-light") ||
@@ -473,6 +474,7 @@ static void buf_snap(VkExec *ex, int pass) {
 }
 
 static int rt05_mode(void) {
+    if (vk_rt06_ambient) return 1;
     const char *value = cfg_get("TOTK_RT05_SHADOWS");
     return value && !strcmp(value, "2") ? 2 : value && !strcmp(value, "1");
 }
@@ -1294,7 +1296,7 @@ static void rt03_lighting_draw(VkExec *ex, const VkPipeState *state, VkViewport 
 
 static void rt05_export(VkExec *ex, VkImage image, VkFormat format, unsigned w, unsigned h, const char *signal) {
     char name[64];
-    snprintf(name, sizeof name, "rt05-%02u-%s", rt04_step, signal);
+    snprintf(name, sizeof name, "%s-%02u-%s", vk_rt06_ambient ? "rt06" : "rt05", rt04_step, signal);
     const char *why = image ? copy_out(ex, image, format, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, w, h, 1, name) : "no image";
     if (why) rt_log("rt05: %s export failed: %s", name, why);
 }
@@ -1486,6 +1488,8 @@ static void rt03_lighting_end(VkExec *ex, int pass) {
             vk_rt03_ready = 1;
         } else rt_log("rt03: same-frame inputs could not be verified, using raster sunlight");
         if (rt03_frame.shadow && vk_rt05_debug) {
+            if (vk_rt06_ambient)
+                rt05_export(ex, vk_sun_raw_image(), VK_FORMAT_R8G8B8A8_UNORM, 800, 448, "raw");
             rt05_export(ex, vk_sun_debug_image(), VK_FORMAT_R8G8B8A8_UNORM, 800, 448, "debug");
             if (vk_rt05_shadows == 1)
                 rt05_export(ex, vk_sun_cutout_image(), VK_FORMAT_R8G8B8A8_UNORM, 800, 448, "reference");
@@ -1496,9 +1500,10 @@ static void rt03_lighting_end(VkExec *ex, int pass) {
             if (classes && (rt03_frame.classes->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
                 rt05_export(ex, rt03_frame.classes->image, VK_FORMAT_R8G8B8A8_UNORM, 1600, 896, "classes");
             const float *c4 = rt03_frame.c4;
-            rt_log("rt05: step %u real frame %llu world us %lld classes %d view "
+            rt_log("%s: step %u real frame %llu world us %lld classes %d view "
                    "%a %a %a %a %a %a %a %a %a %a %a %a projection %a %a near/far %a %a",
-                   rt04_step, (unsigned long long)frame_now(), (long long)frame_step_world_us(), !!classes,
+                   vk_rt06_ambient ? "rt06" : "rt05", rt04_step, (unsigned long long)frame_now(),
+                   (long long)frame_step_world_us(), !!classes,
                    c4[0], c4[1], c4[2], c4[3], c4[4], c4[5], c4[6], c4[7], c4[8], c4[9], c4[10], c4[11],
                    c4[28], c4[33], c4[56], c4[57]);
         }
@@ -1635,6 +1640,7 @@ void vk_dump_rt05_composite_drawn(const VkExec *ex) {
 }
 
 VkImageView vk_rt03_contact(const VkExec *ex, const VkExecJob *job, VkRt03Contact *contact) {
+    if (vk_rt06_ambient) return VK_NULL_HANDLE;
     const float *c4 = rt03_frame.c4;
     if (!rt03_frame.material.img || ex->fence != rt03_frame.fence || job->scene.image != rt03_frame.scene ||
         !rt03_scene_view(&job->scene) ||
@@ -1906,8 +1912,12 @@ static unsigned capture_times(const char *value, int64_t *times, unsigned limit)
 
 void vk_dump_init(int before_guest) {
     const char *burst = cfg_get("TOTK_DUMP_RT05");
+    const char *ambient = cfg_get("TOTK_DUMP_RT06");
+    int ambient_requested = (!burst || !*burst) && ambient && *ambient;
+    if (ambient_requested) burst = ambient;
     int requested = burst && *burst;
     if (before_guest != requested || (!before_guest && rt05_burst)) return;
+    vk_rt06_ambient = ambient_requested;
     if (before_guest && (!rt05_mode() || (rt_config()->gpu && !strcmp(rt_config()->gpu, "null")) || !vk_init()))
         return;
     const char *d = cfg_get("TOTK_DUMP_DIR");
@@ -1917,7 +1927,7 @@ void vk_dump_init(int before_guest) {
     if (rt05_burst) {
         vk_rt05_shadows = rt05_mode();
         if (!vk_rt05_shadows) return;
-        const char *debug = cfg_get("TOTK_RT05_DEBUG");
+        const char *debug = cfg_get(vk_rt06_ambient ? "TOTK_RT06_DEBUG" : "TOTK_RT05_DEBUG");
         vk_rt05_debug = debug && !strcmp(debug, "1");
     }
     const char *geometry = rt05_burst ? burst : dynamic && *dynamic ? dynamic :

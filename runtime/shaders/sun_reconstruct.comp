@@ -1,5 +1,5 @@
 #version 450
-// Reconstruct half-resolution sunlight before the game's depth- and normal-guided scene composite.
+// Reconstruct half-resolution visibility before the game's depth- and normal-guided scene composite.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D raw_status;
 layout(binding = 1) uniform sampler2D linear_depth;
@@ -16,7 +16,7 @@ layout(push_constant) uniform Camera {
     vec4 proj;                     // current scales, near and far
     vec4 world_from_view[3];
     vec4 previous_from_view[3];    // current view to previous view, including camera translation
-    vec4 previous_proj;            // previous scales, history mode, class buffer available
+    vec4 previous_proj;            // previous scales, history mode, class availability + 2 for ambient
 } frame;
 
 vec3 position_at(ivec2 pixel, ivec2 size) {
@@ -33,12 +33,19 @@ struct Surface {
 };
 shared Surface tile[10][10];
 
+bool static_footprint(ivec2 pixel, ivec2 full);
+
 Surface read_surface(ivec2 p, ivec2 size) {
     Surface s = Surface(vec3(0), 0, vec4(0, 1, 0, 1), -1);
     if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, size))) return s;
     s.raw = texelFetch(raw_status, p, 0);
     if (s.raw.r < .99) return s;
     ivec2 full = size * 2, pixel = p * 2 + 1;
+    bool classes = mod(frame.previous_proj.w, 2) > 0;
+    if (frame.previous_proj.w >= 2 && (!classes || !static_footprint(pixel, full))) {
+        s.raw.r = 0;
+        return s;
+    }
     vec3 c = position_at(pixel, full);
     // RT05 raw validity covers the entire 4x4 receiver footprint, including the left and top samples.
     vec3 dx = c - position_at(pixel - ivec2(1, 0), full);
@@ -48,7 +55,7 @@ Surface read_surface(ivec2 p, ivec2 size) {
     s.normal = vec3(dot(frame.world_from_view[0].xyz, n), dot(frame.world_from_view[1].xyz, n),
                     dot(frame.world_from_view[2].xyz, n));
     s.depth = -c.z;
-    if (frame.previous_proj.w > 0) s.object = texelFetch(object_class, pixel, 0).g;
+    if (classes) s.object = texelFetch(object_class, pixel, 0).g;
     return s;
 }
 
@@ -88,6 +95,8 @@ void main() {
     float value = s.raw.g, min_value = value, max_value = value;
     float count = 1, history_weight = 0;
     bool reference = frame.previous_proj.z < 0;
+    bool ambient = frame.previous_proj.w >= 2;
+    vec2 sample_signal = vec2(s.raw.g, ambient ? value : s.raw.a);
     uvec4 history = uvec4(0);
     if (s.depth > 0 && !reference) {
         float sum = value, weights = 1.0;
@@ -101,15 +110,17 @@ void main() {
                 // Near blockers cast sharp edges. A distant blocker has at least the contact range of two metres.
                 float blocker = 2.0 * min(s.raw.a, q.raw.a);
                 float radius = blocker * .004653 / pixel_width;
-                float w = clamp(radius, 0, 1) * (x == 0 || y == 0 ? .25 : .125);
+                float w = (ambient ? 1.0 : clamp(radius, 0, 1)) * (x == 0 || y == 0 ? .25 : .125);
                 sum += w * q.raw.g;
                 weights += w;
                 min_value = min(min_value, q.raw.g);
                 max_value = max(max_value, q.raw.g);
             }
         value = sum / weights;
+        // Quantize current-only ambient so sub-byte drift cannot accumulate into a trail.
+        if (ambient) sample_signal.y = floor(value * 255.0 + .5) / 255.0;
         ivec2 pixel = p * 2 + 1;
-        if (s.object == 0 && static_footprint(pixel, size * 2)) {
+        if (s.object == 0 && (ambient || static_footprint(pixel, size * 2))) {
             if (frame.previous_proj.z > 0) {
                 vec4 c = vec4(position_at(pixel, size * 2), 1);
                 vec3 last = vec3(dot(frame.previous_from_view[0], c), dot(frame.previous_from_view[1], c),
@@ -124,30 +135,39 @@ void main() {
                         uvec4 old = previous.texel[q.y * size.x + q.x];
                         float z = uintBitsToFloat(old.x);
                         vec2 old_filter = unpackHalf2x16(old.z);
-                        vec2 old_ray = unpackHalf2x16(old.w);
-                        // One ray cannot distinguish a changed penumbra sample from a moving silhouette.
-                        // The stored distance saturates at two metres, including sharp shadows on distant receivers.
-                        bool changed_sample = (s.raw.g < .5) != (old_ray.x < .5);
-                        bool different_hit = s.raw.g < .5 && old_ray.x < .5 &&
-                            abs(s.raw.a - old_ray.y) > max(.035, .1 * s.raw.a);
+                        vec2 old_sample = unpackHalf2x16(old.w);
+                        // A neighboring reveal can change spatial visibility with the center ray unchanged.
+                        // Sun history instead distinguishes the two possible outcomes of one ray.
+                        bool changed_sample = ambient ?
+                            any(greaterThan(abs(sample_signal - old_sample), vec2(.5 / 255.0))) :
+                            (s.raw.g < .5) != (old_sample.x < .5);
+                        // Sun hit distances saturate at two metres, including sharp shadows on distant receivers.
+                        bool different_hit = !ambient && s.raw.g < .5 && old_sample.x < .5 &&
+                            abs(s.raw.a - old_sample.y) > max(.035, .1 * s.raw.a);
+                        // Packed ambient history can round just outside a constant neighborhood.
+                        float half_roundoff = ambient ? 1.0 / 4096.0 : 0.0;
                         if (z > 0 && abs(z + last.z) < max(.02, .005 * z) &&
                             dot(s.normal, unpackSnorm4x8(old.y).xyz) >= .95 && !different_hit && !changed_sample &&
-                            old_filter.x >= min_value && old_filter.x <= max_value) {
+                            old_filter.x >= min_value - half_roundoff && old_filter.x <= max_value + half_roundoff) {
                             count = min(old_filter.y + 1, 16.0);
                             history_weight = (count - 1) / count;
-                            value = mix(value, old_filter.x, history_weight);
+                            value = mix(value, clamp(old_filter.x, min_value, max_value), history_weight);
                         }
                     }
                 }
             }
             history = uvec4(floatBitsToUint(s.depth), packSnorm4x8(vec4(s.normal, 0)),
-                            packHalf2x16(vec2(value, count)), packHalf2x16(s.raw.ga));
+                            packHalf2x16(vec2(value, count)), packHalf2x16(sample_signal));
         }
     }
     next_history.texel[p.y * size.x + p.x] = history;
     vec4 light = imageLoad(corrected_light, p);
-    light.a = min(s.raw.b, value);
+    if (ambient) {
+        // The native compositor uses red for the environment terms. Retain baked occlusion.
+        if (s.depth > 0) light.r = min(light.r, value);
+    } else light.a = min(s.raw.b, value);
     imageStore(corrected_light, p, light);
     imageStore(filtered_status, p, vec4(s.raw.r, value, s.raw.ba));
-    imageStore(debug_view, p, vec4(s.raw.g, history_weight, float(history_weight == 0), value));
+    imageStore(debug_view, p, vec4(s.raw.g, history_weight,
+                                  ambient ? sample_signal.y : float(history_weight == 0), value));
 }

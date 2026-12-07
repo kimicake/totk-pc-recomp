@@ -1,6 +1,6 @@
 #version 460
 #extension GL_EXT_ray_query : require
-// Keep the game's lighting buffers intact. Only the direct-sun visibility channel changes in the private copy.
+// Keep the game's lighting buffers intact. The private copy is composed with one visibility signal.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform accelerationStructureEXT scene;
 layout(binding = 1) uniform sampler2D device_depth;
@@ -35,6 +35,9 @@ const uint DEBUG_CUTOUT = 1u;
 const uint DEBUG_MOTION = 2u;
 const uint RT05_RECONSTRUCT = 4u;
 const uint RT05_REFERENCE = 8u;
+const uint RT06_AMBIENT = 32u;
+const float AMBIENT_RADIUS = 1.25;
+const int AMBIENT_SAMPLES = 8;
 
 bool receiver(ivec2 pixel, ivec2 size, out vec3 p) {
     p = vec3(0);
@@ -104,7 +107,19 @@ int cutout_coverage(Cutout d, vec3 weight) {
     return solid ? 1 : 0;
 }
 
-// The third channel is the nearest blocker distance divided by 2 m, clamped to the contact range.
+vec3 ambient_direction(vec3 normal, int sample_index, int samples, out float weight) {
+    // Flip a fixed world-space unoriented axis into the hemisphere. A direction
+    // flip has zero weight at the tangent plane, so small normal changes stay smooth.
+    float y = (float(sample_index) + .5) / float(samples);
+    float angle = float(sample_index) * 2.39996323;
+    float r = sqrt(1.0 - y * y);
+    vec3 axis = vec3(r * cos(angle), y, r * sin(angle));
+    float cosine = dot(normal, axis);
+    weight = abs(cosine);
+    return cosine < 0.0 ? -axis : axis;
+}
+
+// The third channel is the nearest blocker distance divided by the reported distance range.
 vec3 visibility(ivec2 pixel, bool reference, inout uvec4 cutout_counts, inout uint extra_blockers) {
     ivec2 size = textureSize(linear_depth, 0);
     vec3 p, l, r, t, b;
@@ -115,12 +130,15 @@ vec3 visibility(ivec2 pixel, bool reference, inout uvec4 cutout_counts, inout ui
     bool top = receiver(pixel - ivec2(0, 1), size, t) && abs(t.z - p.z) < edge;
     bool bottom = receiver(pixel + ivec2(0, 1), size, b) && abs(b.z - p.z) < edge;
     if (!(left || right) || !(top || bottom)) return vec3(0.5, 1.0, 1.0);
-    vec3 dx = left && (!right || abs(l.z - p.z) < abs(r.z - p.z)) ? p - l : r - p;
-    vec3 dy = top && (!bottom || abs(t.z - p.z) < abs(b.z - p.z)) ? p - t : b - p;
+    bool ambient = (frame.debug & RT06_AMBIENT) != 0u;
+    vec3 dx = left && (ambient || !right || abs(l.z - p.z) < abs(r.z - p.z)) ? p - l : r - p;
+    vec3 dy = top && (ambient || !bottom || abs(t.z - p.z) < abs(b.z - p.z)) ? p - t : b - p;
     vec3 n = normalize(cross(dx, dy));
     if (dot(n, p) > 0) n = -n;
-    if (!(dot(n, frame.sun.xyz) > .05)) return vec3(0.5, 1.0, 1.0);
+    if (ambient && !(dot(n, n) > .99)) return vec3(0.5, 1.0, 1.0);
+    if (!ambient && !(dot(n, frame.sun.xyz) > .05)) return vec3(0.5, 1.0, 1.0);
     bool reconstruct = (frame.debug & RT05_RECONSTRUCT) != 0u;
+    vec3 world_normal = ambient ? normalize(view_to_world(n)) : vec3(0);
     vec3 sun = reconstruct ? normalize(view_to_world(frame.sun.xyz)) : frame.sun.xyz;
     vec3 tangent = normalize(cross(sun, abs(sun.y) < .8 ? vec3(0, 1, 0) : vec3(1, 0, 0)));
     if (reconstruct) {
@@ -132,24 +150,35 @@ vec3 visibility(ivec2 pixel, bool reference, inout uvec4 cutout_counts, inout ui
     }
     vec3 bitangent = cross(sun, tangent);
     vec3 origin = view_to_world(p + .02 * n);
-    int samples = reconstruct ? (reference ? 64 : 1) : 8;
+    int samples = ambient ? (reference ? 64 : AMBIENT_SAMPLES) : reconstruct ? (reference ? 64 : 1) : 8;
     // Each texel visits the complete reference disk over 64 real frames.
     uvec2 texel = uvec2(pixel / 2);
     uint scramble = texel.x * 0x9e3779b9u + texel.y * 0x85ebca6bu;
     uint phase = ((scramble ^ (scramble >> 16)) + 37u * (frame.debug >> 8)) & 63u;
     int open = 0;
-    float nearest = 2.0;
+    float ambient_open = 0.0, ambient_weight = 0.0;
+    float distance_range = ambient ? AMBIENT_RADIUS : 2.0;
+    float ray_limit = ambient ? AMBIENT_RADIUS : 64.0;
+    float nearest = distance_range;
     for (int i = 0; i < samples; i++) {
-        int index = samples == 1 ? int(phase) : i;
-        float radius = sqrt((float(index) + .5) / (reconstruct ? 64.0 : 8.0)) *
-                       (reconstruct ? tan(radians(.2666)) : .004653);
-        float angle = float(index) * 2.39996323;
-        vec3 direction = normalize(sun + radius * (cos(angle) * tangent + sin(angle) * bitangent));
-        if (!reconstruct) direction = view_to_world(direction);
+        float weight = 1.0;
+        vec3 direction;
+        if (ambient) {
+            direction = ambient_direction(world_normal, i, samples, weight);
+            if (weight == 0.0) continue;
+            ambient_weight += weight;
+        } else {
+            int index = samples == 1 ? int(phase) : i;
+            float radius = sqrt((float(index) + .5) / (reconstruct ? 64.0 : 8.0)) *
+                           (reconstruct ? tan(radians(.2666)) : .004653);
+            float angle = float(index) * 2.39996323;
+            direction = normalize(sun + radius * (cos(angle) * tangent + sin(angle) * bitangent));
+            if (!reconstruct) direction = view_to_world(direction);
+        }
         rayQueryEXT ray;
         uint flags = frame.sun.w > 0.0 ? 0u : gl_RayFlagsOpaqueEXT;
-        rayQueryInitializeEXT(ray, scene, flags, 0xff, origin, .005, direction, 64.0);
-        float closest_hole = 64.0;
+        rayQueryInitializeEXT(ray, scene, flags, 0xff, origin, .005, direction, ray_limit);
+        float closest_hole = ray_limit;
         while (rayQueryProceedEXT(ray)) {
             if (rayQueryGetIntersectionTypeEXT(ray, false) != gl_RayQueryCandidateIntersectionTriangleEXT ||
                 rayQueryGetIntersectionGeometryIndexEXT(ray, false) != 1u)
@@ -168,10 +197,12 @@ vec3 visibility(ivec2 pixel, bool reference, inout uvec4 cutout_counts, inout ui
         }
         if (rayQueryGetIntersectionTypeEXT(ray, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
             open++;
-            if (closest_hole < 64.0) cutout_counts.z++;
+            if (ambient) ambient_open += weight;
+            if (closest_hole < ray_limit) cutout_counts.z++;
         } else {
             float hit = rayQueryGetIntersectionTEXT(ray, true);
             nearest = min(nearest, hit);
+            if (ambient) ambient_open += weight * smoothstep(0.0, AMBIENT_RADIUS, hit);
             if (closest_hole < hit) cutout_counts.w++;
             if ((frame.debug & DEBUG_CUTOUT) != 0u && rayQueryGetIntersectionGeometryIndexEXT(ray, true) == 1u) {
                 rayQueryInitializeEXT(ray, scene, gl_RayFlagsCullNoOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
@@ -182,7 +213,7 @@ vec3 visibility(ivec2 pixel, bool reference, inout uvec4 cutout_counts, inout ui
             }
         }
     }
-    return vec3(1.0, float(open) / samples, nearest * .5);
+    return vec3(1.0, ambient ? ambient_open / ambient_weight : float(open) / samples, nearest / distance_range);
 }
 
 void main() {
@@ -196,7 +227,8 @@ void main() {
     uvec4 cutout_counts = uvec4(0);
     uint extra_blockers = 0;
     bool motion_probe = (frame.debug & DEBUG_MOTION) != 0u;
-    vec3 status = outside && (raster.a > 0 || motion_probe) ?
+    bool ambient = (frame.debug & RT06_AMBIENT) != 0u;
+    vec3 status = outside && (ambient || raster.a > 0 || motion_probe) ?
         visibility(pixel, (frame.debug & RT05_REFERENCE) != 0u, cutout_counts, extra_blockers) : vec3(0.0, 1.0, 1.0);
     vec3 trace = status;
     bool reconstruct = (frame.debug & RT05_RECONSTRUCT) != 0u;
@@ -216,7 +248,7 @@ void main() {
                 }
             }
     }
-    float alpha = min(raster.a, status.y);
+    float alpha = ambient ? raster.a : min(raster.a, status.y);
     if ((frame.debug & DEBUG_CUTOUT) != 0u) {
         float samples = reconstruct ? ((frame.debug & RT05_REFERENCE) != 0u ? 64.0 : 1.0) : 8.0;
         float without_cutout = min(raster.a, status.y + float(extra_blockers) / samples);
@@ -230,7 +262,7 @@ void main() {
         imageStore(cutout_status, p, vec4(reference, 0, 0, 1));
     }
     if (motion_probe) status = trace;
-    imageStore(ray_status, p, vec4(status.xy, raster.a, status.z));
+    imageStore(ray_status, p, vec4(status.xy, ambient ? raster.r : raster.a, status.z));
     raster.a = alpha;
     imageStore(corrected_light, p, raster);
 }
