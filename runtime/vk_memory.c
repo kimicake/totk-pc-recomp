@@ -1850,7 +1850,7 @@ void vk_mem_gpu_pending(uint64_t addr, uint64_t size) {
             plat_mutex_unlock_shared(&pool_lock);
         }
         aw_put(addr, addr + size, f ? f : vk_sync_issued() + 1, seq, k);
-    } else if (size && vk_dump_rt05_pending()) {
+    } else if (size && vk_dump_verified_inputs_pending()) {
         uint64_t f = vk_exec_recording_fence();
         aw_add(addr, addr + size, f ? f : vk_sync_issued() + 1, 0);
     }

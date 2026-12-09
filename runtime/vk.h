@@ -570,6 +570,7 @@ void vk_hdr_image_gone(VkImage image);
 // name that format for them with writes masked off (vk_exec.c null_attach_view, vk_pipeline.c gkey_fill).
 #define VK_EXEC_NULL_ATTACH_FMT VK_FORMAT_R8_UNORM
 void vk_exec_null_attach_release(void);   // vk_device.c, before the device goes: frees the dummy attachments
+int vk_texture_peek(const tex_t *t, VkTexImage *image);   // copy cached image metadata without reviving or uploading
 const VkTexImage *vk_texture_get(const tex_t *t);   // created and made current; NULL for BUFFER or unmapped formats
 const VkTexImage *vk_texture_revive(const tex_t *t, uint32_t pos);  // the entry vk_texture_get would return if it exists, made live at op pos
 // A texture slot; a slot whose texture was finalized follows the live texture at the same storage (hle_nvn.c).
@@ -580,7 +581,7 @@ void vk_texture_lock(void);
 void vk_texture_unlock(void);
 const VkTexImage *vk_texture_by_id_locked(int id, view_t *view, int *has_view);
 // Inspect the current cached slot without resolving it or submitting a texture upload.
-const VkTexImage *vk_texture_cached_slot_locked(int id);
+const VkTexImage *vk_texture_cached_slot_locked(int id, int *has_view);
 // 1 when slot id's entry had its freshness check in this submission, so vk_texture_by_id_locked would only look it up.
 // No lock: a context of a chunked replay asks before taking the texture lock.
 int vk_texture_slot_checked(int id);

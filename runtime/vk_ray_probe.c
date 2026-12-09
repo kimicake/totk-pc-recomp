@@ -10,6 +10,7 @@
 #include "input.h"
 #include "vk.h"
 #include "vk_exec.h"
+#include "vk_rt07_depth.h"
 #include "sun_casters_spv.h"
 #include "sun_visibility_spv.h"
 #include "sun_reconstruct_spv.h"
@@ -715,6 +716,7 @@ static struct {
     VkDeviceAddress rigid_address;
     uint32_t rigid_generation, probe_triangles;
     int rigid_action;
+    unsigned local_timed;
     VkImage image[5];
     VkImageView view[5];
     VmaAllocation image_alloc[5];
@@ -870,7 +872,7 @@ int vk_sun_shadow_prepare(void) {
     p->ctx = c;
     p->budget = 64u << 20;
     if (vk_rt05_shadows && !c->has_fragment_stores) return 0;
-    if (!vk_sun_shadow_mode_prepare()) return 0;
+    if (!vk_rt07_local && !vk_sun_shadow_mode_prepare()) return 0;
     VkPhysicalDeviceAccelerationStructurePropertiesKHR limit = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
     VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &limit};
@@ -948,13 +950,25 @@ int vk_sun_shadow_prepare(void) {
     }
     const VkDescriptorType caster_types[] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                              VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+    if (!sun_pipeline(&sunlight.casters, caster_types, 4, sizeof(SunCasterDispatch), sun_casters_spv, sizeof sun_casters_spv))
+        return 0;
+    if (vk_rt07_local) {
+        handle.accelerationStructure = p->tlas.handle;
+        VkDeviceAddress tlas = p->address(c->device, &handle);
+        if (!tlas) return 0;
+        const uint32_t words[] = {(uint32_t)tlas, (uint32_t)(tlas >> 32)};
+        CHECK(ray_buffer(p, &sunlight.mode, VK_RT07_STORAGE_BYTES,
+                         storage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, upload, 0));
+        CHECK(vmaCopyMemoryToAllocation(c->vma, words, sunlight.mode.allocation, sunlight.mode.offset, sizeof words));
+        scene_timestamps(p, 6);
+        return sunlight.ready = 1;
+    }
     const VkDescriptorType vis_types[] = {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
         VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
     if (!sun_image(c, 0) || !sun_image(c, 1) || (masked_capacity && !sun_image(c, 2)) ||
-        !sun_pipeline(&sunlight.casters, caster_types, 4, sizeof(SunCasterDispatch), sun_casters_spv, sizeof sun_casters_spv) ||
         !sun_pipeline(&sunlight.visibility, vis_types, 10, sizeof(VkSunReceiverParams), sun_visibility_spv, sizeof sun_visibility_spv))
         return 0;
     if (vk_rt05_shadows) {
@@ -1117,12 +1131,30 @@ VkImage vk_sun_raw_image(void) {
     return sunlight.dispatched ? sunlight.image[3] : VK_NULL_HANDLE;
 }
 
+VkDescriptorBufferInfo vk_rt07_scene_binding(void) {
+    return (VkDescriptorBufferInfo){sunlight.mode.handle, sunlight.mode.offset, VK_RT07_STORAGE_BYTES};
+}
+
+int vk_rt07_scene_built(void) {
+    return vk_rt07_local && sunlight.dispatched;
+}
+
+void vk_rt07_point_timestamp(VkExec *ex, int end) {
+    RayProbe *p = &sunlight.scene;
+    if (!p->timestamps || sunlight.local_timed == 2) return;
+    rc_vkCmdWriteTimestamp2(ex->cb, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, p->timestamps,
+                         2 + 2 * sunlight.local_timed + (end != 0));
+    if (end) sunlight.local_timed++;
+    ex->recorded++;
+}
+
+// RT07 uses the built scene through its per-light draw and has no sunlight image to return.
 VkImageView vk_sun_shadow_record(VkExec *ex, const VkSunCaster *caster, uint32_t draws, uint32_t triangles,
                                 uint32_t opaque, const VkDescriptorImageInfo *opacity, const VkSunRigid *rigid,
                                 VkBuffer feedback, VkDeviceSize feedback_bytes, const float eye[4], const VkSunReceiverParams *params,
                                 const VkTexImage *device, const VkTexImage *linear, const VkTexImage *light, VkImageView classes, VkImage scene_image) {
     RayProbe *p = &sunlight.scene;
-    if (!sunlight.ready || !sunlight.mode_copied || sunlight.dispatched || !draws || draws > VK_SUN_MAX_DRAWS ||
+    if (!sunlight.ready || (!vk_rt07_local && !sunlight.mode_copied) || sunlight.dispatched || !draws || draws > VK_SUN_MAX_DRAWS ||
         !opaque || triangles > VK_SUN_MAX_TRIANGLES || opaque > triangles ||
         triangles - opaque > VK_SUN_MAX_CUTOUT_TRIANGLES ||
         (triangles != opaque && (!opacity || sunlight.blas.geometryCount != 2)))
@@ -1143,7 +1175,7 @@ VkImageView vk_sun_shadow_record(VkExec *ex, const VkSunCaster *caster, uint32_t
     }
     VkDescriptorImageInfo images[6];
     const VkTexImage *inputs[] = {device, linear, light};
-    for (unsigned i = 0; i < 3; i++) {
+    for (unsigned i = 0; !vk_rt07_local && i < 3; i++) {
         const VkTexImage *t = inputs[i];
         VkImageView view = vk_exec_target_view(t, t->format, VK_IMAGE_VIEW_TYPE_2D, t->aspect, 0, 0, 1, 0);
         if (!view) return VK_NULL_HANDLE;
@@ -1167,7 +1199,7 @@ VkImageView vk_sun_shadow_record(VkExec *ex, const VkSunCaster *caster, uint32_t
                     VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     }
     if (p->timestamps) {
-        vkCmdResetQueryPool(p->cb, p->timestamps, 0, reconstruct ? 4 : 3);
+        vkCmdResetQueryPool(p->cb, p->timestamps, 0, vk_rt07_local ? 6 : reconstruct ? 4 : 3);
         vkCmdWriteTimestamp2(p->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, p->timestamps, 0);
     }
     ray_barrier(p->cb, VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT | VK_PIPELINE_STAGE_2_HOST_BIT | COMPUTE,
@@ -1220,6 +1252,15 @@ VkImageView vk_sun_shadow_record(VkExec *ex, const VkSunCaster *caster, uint32_t
     ray_build(p, &sunlight.tlas, rigid ? 2 : 1);
 
     if (p->timestamps) vkCmdWriteTimestamp2(p->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, p->timestamps, 1);
+    if (vk_rt07_local) {
+        ray_barrier(p->cb, BUILD, AS_WRITE, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, AS_READ);
+        ex->recorded += 10;
+        vk_exec_draw_new_cb(ex);
+        sunlight.dispatched = 1;
+        rt_log("rt07: %u caster draws, %u triangle capacity, %llu bytes reserved",
+               draws, triangles, (unsigned long long)p->bytes_used);
+        return VK_NULL_HANDLE;
+    }
     VkImageMemoryBarrier2 barriers[5];
     unsigned initialized = reconstruct ? 5 : targets;
     for (unsigned i = 0; i < initialized; i++)
@@ -1300,15 +1341,19 @@ int vk_sun_shadow_reset(void) {
     if (!p->ctx) return 0;
     VkDevice d = p->ctx->device;
     sun_composite_results(d);
-    uint64_t tick[4];
-    unsigned count = sunlight.reconstruction.pipe ? 4 : 3;
+    uint64_t tick[6];
+    unsigned count = vk_rt07_local ? 2 + 2 * sunlight.local_timed : sunlight.reconstruction.pipe ? 4 : 3;
     if (sunlight.dispatched && p->timestamps &&
         vkGetQueryPoolResults(d, p->timestamps, 0, count, sizeof tick, tick, sizeof *tick, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
         double to_ms = p->ctx->props.limits.timestampPeriod / 1e6;
-        rt_log(vk_rt06_ambient ? "rt06: GPU geometry decode and build %.3f ms, ambient trace %.3f ms" :
+        if (vk_rt07_local) {
+            rt_log("rt07: GPU geometry decode and build %.3f ms", ((tick[1] - tick[0]) & p->timestamp_mask) * to_ms);
+            for (unsigned i = 2; i + 1 < count; i += 2)
+                rt_log("rt07: GPU point draw %.3f ms", ((tick[i+1] - tick[i]) & p->timestamp_mask) * to_ms);
+        } else rt_log(vk_rt06_ambient ? "rt06: GPU geometry decode and build %.3f ms, ambient trace %.3f ms" :
                                  "rt03: GPU geometry decode and build %.3f ms, sun trace %.3f ms",
                ((tick[1] - tick[0]) & p->timestamp_mask) * to_ms, ((tick[2] - tick[1]) & p->timestamp_mask) * to_ms);
-        if (count == 4)
+        if (sunlight.reconstruction.pipe)
             rt_log("%s: GPU filter %.3f ms", vk_rt06_ambient ? "rt06" : "rt05",
                    ((tick[3] - tick[2]) & p->timestamp_mask) * to_ms);
     }
@@ -1325,6 +1370,7 @@ int vk_sun_shadow_reset(void) {
     }
     if (!current) sunlight.rigid_generation = 0;
     sunlight.rigid_action = sunlight.mode_copied = sunlight.filter_copied = sunlight.dispatched = 0;
+    sunlight.local_timed = 0;
     return current;
 }
 

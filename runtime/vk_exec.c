@@ -30,7 +30,6 @@
 #include "vk_exec.h"
 
 #define WEAK __attribute__((weak))
-#define CALL_DEPTH 8
 
 typedef struct {
     VkImage image;
@@ -151,7 +150,7 @@ static uint32_t level_extent(uint32_t v, uint32_t level) {
 // A view format other than the texture's is used when both map directly and have the same texel size (the image is
 // created MUTABLE_FORMAT for colour formats). blocks: t is a BC texture with block_views, and the view an uncompressed
 // format whose texel is one of its blocks.
-static int view_format(const tex_t *t, const view_t *v, int blocks, VkFormat *out) {
+int vk_exec_color_view_format(const tex_t *t, const view_t *v, int blocks, VkFormat *out) {
     TexVkFormat a, b;
     int bw, bh, vbw, vbh;
     if (!tex_vk_format(t->d.format, &a) || a.vk != a.ideal || !tex_vk_format(v->format, &b) || b.vk != b.ideal ||
@@ -296,7 +295,7 @@ static int bc_target(const tex_t *t, const view_t *v, int has_v, const VkTexImag
         warn_once(W_LEVEL, "render target level %u of a %u-level texture: left out", level, img->levels);
         return 1;
     }
-    if (!has_v || !v->set_format || !view_format(t, v, 1, &fmt) || !bc_standin(img, level, fmt, &s)) {
+    if (!has_v || !v->set_format || !vk_exec_color_view_format(t, v, 1, &fmt) || !bc_standin(img, level, fmt, &s)) {
         warn_once(W_BLOCK_VIEW, "render target format %#x (%ux%u) through view format %#x: no block view, left out",
                   t->d.format, t->d.width, t->d.height, has_v && v->set_format ? v->format : 0);
         return 1;
@@ -322,27 +321,18 @@ static int bc_target(const tex_t *t, const view_t *v, int has_v, const VkTexImag
 enum { HOLD_TEX, HOLD_DLSS, HOLD_WRITES, HOLD_N };
 static void scan_hold(int why);
 
-// scan: the state scan's resolution, which creates nothing and leaves out a texture without an image yet.
-static void resolve_target(const tex_t *t, const view_t *v, int has_v, int depth_slot, VkExecTarget *o, const VkExec *scan) {
-    memset(o, 0, sizeof *o);
-    o->tex = t;
-    if (!t) return;
-    const VkTexImage *img = scan ? vk_texture_revive(t, scan->pos) : vk_texture_get(t);
-    if (scan && !img) {
-        if (t->mem) scan_hold(HOLD_TEX);
-        return;
-    }
-    if (img && !depth_slot && bc_target(t, v, has_v, img, o, scan != NULL)) return;   // a 3D BC image: its stand-in
+static void resolve_target_image(const tex_t *t, const view_t *v, int has_v, int depth_slot,
+                                 const VkTexImage *img, VkExecTarget *o, int report) {
     VkImageUsageFlags need = depth_slot ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     int is3d = img && img->type == VK_IMAGE_TYPE_3D && !depth_slot;   // slices drawn through 2D views (2D_ARRAY_COMPATIBLE)
     if (!img || !(img->usage & need) || (img->type != VK_IMAGE_TYPE_2D && !is3d)) {
-        warn_once(W_UNRENDERABLE, "render target format %#x target %d (%ux%u) is not renderable here: left out",
+        if (report) warn_once(W_UNRENDERABLE, "render target format %#x target %d (%ux%u) is not renderable here: left out",
                   t->d.format, t->d.target, t->d.width, t->d.height);
         return;
     }
     uint32_t level = has_v && v->set_levels ? v->base_level : 0;
     if (level >= img->levels) {
-        warn_once(W_LEVEL, "render target level %u of a %u-level texture: left out", level, img->levels);
+        if (report) warn_once(W_LEVEL, "render target level %u of a %u-level texture: left out", level, img->levels);
         return;
     }
     // A 3D level's depth planes take the place of layers (Vulkan views them as the array layers of a 2D array view).
@@ -353,7 +343,7 @@ static void resolve_target(const tex_t *t, const view_t *v, int has_v, int depth
         layers = v->nlayers ? v->nlayers : (base < nlay ? nlay - base : 0);
     }
     if (base >= nlay || !layers) {
-        warn_once(W_LAYER, "render target layer %u of a %u-layer texture: left out", base, nlay);
+        if (report) warn_once(W_LAYER, "render target layer %u of a %u-layer texture: left out", base, nlay);
         return;
     }
     if (base + layers > nlay) layers = nlay - base;
@@ -361,20 +351,20 @@ static void resolve_target(const tex_t *t, const view_t *v, int has_v, int depth
     int32_t nvn_fmt = t->d.format;
     int blocks = !depth_slot && img->block_views;
     if (blocks) {   // a BC texture takes draws only through an uncompressed view of its blocks
-        if (!has_v || !v->set_format || !view_format(t, v, 1, &fmt)) {
-            warn_once(W_BLOCK_VIEW, "render target format %#x (%ux%u) through view format %#x: no block view, left out",
+        if (!has_v || !v->set_format || !vk_exec_color_view_format(t, v, 1, &fmt)) {
+            if (report) warn_once(W_BLOCK_VIEW, "render target format %#x (%ux%u) through view format %#x: no block view, left out",
                       t->d.format, t->d.width, t->d.height, has_v && v->set_format ? v->format : 0);
             return;
         }
         nvn_fmt = v->format;
         if (layers > 1) {   // an uncompressed view of a BC image has one layer (no maintenance6 here)
-            warn_once(W_BLOCK_LAYERS, "render target format %#x: block view of %u layers, first layer only", t->d.format,
+            if (report) warn_once(W_BLOCK_LAYERS, "render target format %#x: block view of %u layers, first layer only", t->d.format,
                       layers);
             layers = 1;
         }
     } else if (!depth_slot && has_v && v->set_format && v->format != t->d.format) {
-        if (view_format(t, v, 0, &fmt)) nvn_fmt = v->format;
-        else warn_once(W_VIEW_FORMAT, "render target view format %#x of a format %#x texture: texture format used",
+        if (vk_exec_color_view_format(t, v, 0, &fmt)) nvn_fmt = v->format;
+        else if (report) warn_once(W_VIEW_FORMAT, "render target view format %#x of a format %#x texture: texture format used",
                        v->format, t->d.format);
     }
     o->image = img->image;
@@ -392,6 +382,33 @@ static void resolve_target(const tex_t *t, const view_t *v, int has_v, int depth
     o->samples = img->samples ? img->samples : 1;
     o->nvn_format = nvn_fmt;
     if (!o->aspect) o->image = VK_NULL_HANDLE;
+}
+
+// scan: the state scan's resolution, which creates nothing and leaves out a texture without an image yet.
+static void resolve_target(const tex_t *t, const view_t *v, int has_v, int depth_slot, VkExecTarget *o, const VkExec *scan) {
+    memset(o, 0, sizeof *o);
+    o->tex = t;
+    if (!t) return;
+    const VkTexImage *img = NULL;
+    if (vk_exec_target_has_storage(t)) img = scan ? vk_texture_revive(t, scan->pos) : vk_texture_get(t);
+    if (scan && !img) {
+        if (t->mem) scan_hold(HOLD_TEX);
+        return;
+    }
+    if (img && !depth_slot && bc_target(t, v, has_v, img, o, scan != NULL)) return;   // a 3D BC image: its stand-in
+    resolve_target_image(t, v, has_v, depth_slot, img, o, 1);
+}
+
+int vk_exec_peek_render_target(const tex_t *tex, const view_t *view, int has_view, int depth_slot, VkExecTarget *target) {
+    *target = (VkExecTarget){.tex = tex};
+    if (!vk_exec_target_has_storage(tex)) return 1;
+    VkTexImage image;
+    if (!vk_texture_peek(tex, &image) || !image.image || image.type != VK_IMAGE_TYPE_2D ||
+        image.block_views || image.bound || image.mirrored)
+        return 0;
+    resolve_target_image(tex, view, has_view, depth_slot, &image, target, 0);
+    target->img = NULL;
+    return 1;
 }
 
 /* The size of a pass without attachments: the far corner of viewport 0, else of the scissor, 1..16384, as
@@ -424,11 +441,9 @@ static void resolve_rt_as(VkExec *ex, int peek) {
         ex->pass_color[i] = t->image ? t->format : VK_FORMAT_UNDEFINED;
         ex->pipe.color_fmt[i] = t->image ? t->nvn_format : 0;
         if (!t->image) continue;
-        if (t->width < w) w = t->width;
-        if (t->height < h) h = t->height;
+        vk_exec_target_extent(t, &w, &h, &scale);
         if (t->layers < layers) layers = t->layers;
         if (!samples) samples = t->samples;
-        if (t->scale > scale) scale = t->scale;
     }
     VkExecTarget *d = &ex->depth;
     resolve_target(r->depth, &r->dview, r->has_dview, 1, d, peek ? ex : NULL);
@@ -436,11 +451,9 @@ static void resolve_rt_as(VkExec *ex, int peek) {
     ex->pass_stencil = d->image && (d->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? d->format : VK_FORMAT_UNDEFINED;
     ex->pipe.depth_fmt = d->image ? d->nvn_format : 0;
     if (d->image) {
-        if (d->width < w) w = d->width;
-        if (d->height < h) h = d->height;
+        vk_exec_target_extent(d, &w, &h, &scale);
         if (d->layers < layers) layers = d->layers;
         if (!samples) samples = d->samples;
-        if (d->scale > scale) scale = d->scale;
     }
     ex->pass_noatt = w == UINT32_MAX;
     if (ex->pass_noatt) {
@@ -891,11 +904,15 @@ VkBuffer vk_exec_inline_buffer(VkDeviceSize size) {
 }
 
 VkRect2D vk_exec_scissor(const VkExec *ex) {
-    int64_t w = ex->pass_w, h = ex->pass_h;
-    if (!ex->has_scissor) return (VkRect2D){{0, 0}, {(uint32_t)w, (uint32_t)h}};
-    int64_t k = ex->pass_scale > 1 ? ex->pass_scale : 1;
-    int64_t x0 = ex->scissor.x * k, y0 = ex->scissor.y * k;
-    int64_t x1 = x0 + (int64_t)ex->scissor.w * k, y1 = y0 + (int64_t)ex->scissor.h * k;
+    return vk_exec_scissor_for_extent(ex->has_scissor ? &ex->scissor : NULL, ex->pass_w, ex->pass_h, ex->pass_scale);
+}
+
+VkRect2D vk_exec_scissor_for_extent(const p_scissor *scissor, uint32_t width, uint32_t height, uint32_t scale) {
+    int64_t w = width, h = height;
+    if (!scissor) return (VkRect2D){{0, 0}, {width, height}};
+    int64_t k = scale > 1 ? scale : 1;
+    int64_t x0 = scissor->x * k, y0 = scissor->y * k;
+    int64_t x1 = x0 + (int64_t)scissor->w * k, y1 = y0 + (int64_t)scissor->h * k;
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > w) x1 = w;
@@ -922,8 +939,10 @@ static void clear_attachment(VkExec *ex, const VkClearAttachment *a) {
     VkClearRect cr = {vk_exec_scissor(ex), 0, ex->pass_layers};
     if (!cr.rect.extent.width || !cr.rect.extent.height) return;
     vkCmdClearAttachments(ex->cb, 1, a, 1, &cr);
-    if (vk_dump_armed && vk_rt05_shadows)
-        vk_dump_rt05_image_write(ex, a->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT ? ex->color[a->colorAttachment].img : ex->depth.img);
+    if (vk_dump_armed && (vk_rt05_shadows || vk_rt07_local)) {
+        const VkExecTarget *t = a->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT ? &ex->color[a->colorAttachment] : &ex->depth;
+        vk_dump_lighting_image_write(ex, t->img, t->level, t->base_layer);
+    }
     ex->recorded++;
     ex->fb_dirty |= a->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT ? 1u << a->colorAttachment : 0x100u;
 }
@@ -933,7 +952,8 @@ static void clear_color(VkExec *ex, const p_clear_color *c) {
     if (ex->render_disabled) return;
     resolve_rt(ex);
     int i = c->index;
-    if (i < 0 || i >= (int)ex->pass_ncolor || !ex->color[i].image) {
+    const VkExecTarget *t = vk_exec_clear_color_target(ex->color, ex->pass_ncolor, i);
+    if (!t) {
         warn_once(W_CLEAR_TARGET, "colour clear of target %d, which is not bound or not renderable: skipped", i);
         return;
     }
@@ -943,14 +963,14 @@ static void clear_color(VkExec *ex, const p_clear_color *c) {
         warn_once(W_CLEAR_MASK, "colour clear with channel mask %#x is not replayed: skipped", mask);
         return;
     }
-    const VkExecTarget *t = &ex->color[i];
     VkClearColorValue cv;
     memcpy(cv.float32, c->rgba, sizeof cv.float32);   // integer targets: the payload's bits as the front end stored them
     if (whole_target(ex, t)) {
         vk_exec_barrier(ex);
         VkImageSubresourceRange r = {VK_IMAGE_ASPECT_COLOR_BIT, t->level, 1, t->base_layer, t->layers};
         vkCmdClearColorImage(ex->cb, t->image, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &r);
-        if (vk_dump_armed && vk_rt05_shadows) vk_dump_rt05_image_write(ex, t->img);
+        if (vk_dump_armed && (vk_rt05_shadows || vk_rt07_local))
+            vk_dump_lighting_image_write(ex, t->img, t->level, t->base_layer);
         ex->recorded++;
         vk_texture_gpu_written(t->tex);
         return;
@@ -965,13 +985,10 @@ static void clear_ds(VkExec *ex, const p_clear_ds *c) {
     resolve_rt(ex);
     const VkExecTarget *t = &ex->depth;
     if (!t->image) return;
-    VkImageAspectFlags asp = 0;
-    if (c->depth_mask && (t->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) asp |= VK_IMAGE_ASPECT_DEPTH_BIT;
+    VkImageAspectFlags asp = vk_exec_clear_ds_aspects(c, t->aspect);
     uint32_t sm = (uint32_t)c->stencil_mask & 0xff;
-    if (sm && (t->aspect & VK_IMAGE_ASPECT_STENCIL_BIT)) {
-        if (sm == 0xff) asp |= VK_IMAGE_ASPECT_STENCIL_BIT;
-        else warn_once(W_STENCIL_MASK, "stencil clear with mask %#x is not replayed: skipped", sm);
-    }
+    if (sm && sm != 0xff && (t->aspect & VK_IMAGE_ASPECT_STENCIL_BIT))
+        warn_once(W_STENCIL_MASK, "stencil clear with mask %#x is not replayed: skipped", sm);
     if (!asp) return;
     float d = c->depth < 0.0f ? 0.0f : c->depth > 1.0f ? 1.0f : c->depth;
     VkClearDepthStencilValue v = {d, (uint32_t)c->stencil & 0xff};
@@ -979,7 +996,8 @@ static void clear_ds(VkExec *ex, const p_clear_ds *c) {
         vk_exec_barrier(ex);
         VkImageSubresourceRange r = {asp, t->level, 1, t->base_layer, t->layers};
         vkCmdClearDepthStencilImage(ex->cb, t->image, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r);
-        if (vk_dump_armed && vk_rt05_shadows) vk_dump_rt05_image_write(ex, t->img);
+        if (vk_dump_armed && (vk_rt05_shadows || vk_rt07_local))
+            vk_dump_lighting_image_write(ex, t->img, t->level, t->base_layer);
         ex->recorded++;
         vk_texture_gpu_written(t->tex);
         return;
@@ -1013,10 +1031,12 @@ int vk_exec_barrier_merge_on(void) {
     return on;
 }
 
+int vk_exec_barrier_may_merge(const VkExec *ex, int bits) {
+    return ex->bmerge && (bits & 0x10) && !(bits & ~0x12) && vk_ctx()->feedback == VK_FEEDBACK_LAYOUT;
+}
+
 static int barrier_merges(const VkExec *ex, int bits) {
-    if (!ex->bmerge || !ex->in_pass || ex->pass_storage || !(bits & 0x10) || (bits & ~0x12) ||
-        vk_ctx()->feedback != VK_FEEDBACK_LAYOUT)
-        return 0;
+    if (!ex->in_pass || ex->pass_storage || !vk_exec_barrier_may_merge(ex, bits)) return 0;
     for (int i = 0; i < ex->pass_ncolor && i < 8; i++)
         if (ex->color[i].image && ex->color[i].img && ex->color[i].img->image != ex->color[i].image) return 0;
     return 1;
@@ -1192,7 +1212,8 @@ static int walk(VkExec *ex, const op_hdr *h, int depth, const op_hdr *stop) {
         case OP_BEGIN: case OP_FENCE_SYNC: break;   // FENCE_SYNC: the front end signals it at submit (p_fence_sync)
         case OP_JUMP: h = (const op_hdr *)(uintptr_t)((const p_jump *)a)->target; continue;
         case OP_CALL:
-            if (depth >= CALL_DEPTH) rt_fatal("vk: command buffer calls nested deeper than %d", CALL_DEPTH);
+            if (depth >= VK_EXEC_CALL_DEPTH) rt_fatal("vk: command buffer calls nested deeper than %d", VK_EXEC_CALL_DEPTH);
+            if (vk_rt07_local && vk_dump_armed && !ex->chunked) ex->rt07_returns[depth] = nvn_op_next(h);
             walk(ex, nvn_op_first(((const p_jump *)a)->target), depth + 1, NULL);
             break;
         case OP_SET_RT: set_rt(ex, a); break;
@@ -1214,7 +1235,15 @@ static int walk(VkExec *ex, const op_hdr *h, int depth, const op_hdr *stop) {
             if (h->op == OP_DISPATCH || h->op == OP_DISPATCH_IND) ex->fr.dispatches++, ex->split_draws++;
         case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM: case OP_BIND_VBUF:
         case OP_BIND_UBO: case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_SAMP: case OP_BIND_IMG:
-            vk_exec_op_draw(ex, h->op, a);
+            if (h->op == OP_DRAW_IDX && vk_rt07_local && vk_dump_armed && !ex->chunked) {
+                ex->rt07_op = h;
+                ex->rt07_call_depth = (unsigned)depth;
+                vk_rt07_plan_draw(ex, a);
+                vk_exec_op_draw(ex, h->op, a);
+                ex->rt07_op = NULL;
+            } else {
+                vk_exec_op_draw(ex, h->op, a);
+            }
             break;
         case OP_COPY_B2B: case OP_COPY_B2T: case OP_COPY_T2B: case OP_COPY_T2T: case OP_CLEAR_TEX:
             if (h->op != OP_CLEAR_TEX) ex->fr.copies++;
@@ -1367,7 +1396,7 @@ static void count_ops(const op_hdr *h, int depth, OpCounts *c) {
             h = (const op_hdr *)(uintptr_t)((const p_jump *)a)->target;
             continue;
         }
-        if (h->op == OP_CALL && depth < CALL_DEPTH) count_ops(nvn_op_first(((const p_jump *)a)->target), depth + 1, c);
+        if (h->op == OP_CALL && depth < VK_EXEC_CALL_DEPTH) count_ops(nvn_op_first(((const p_jump *)a)->target), depth + 1, c);
         c->draws += draw_op(h->op) || h->op == OP_DISPATCH || h->op == OP_DISPATCH_IND;
         c->upd += h->op == OP_UPDATE_UB;
         c->cond += h->op == OP_RENDER_COND;
@@ -1722,7 +1751,7 @@ static void scan(VkExec *s, int hi, const op_hdr *h, int depth) {
         case OP_BEGIN: break;
         case OP_JUMP: h = (const op_hdr *)(uintptr_t)((const p_jump *)a)->target; continue;
         case OP_CALL:
-            if (depth < CALL_DEPTH) scan(s, hi, nvn_op_first(((const p_jump *)a)->target), depth + 1);   // else walk stops
+            if (depth < VK_EXEC_CALL_DEPTH) scan(s, hi, nvn_op_first(((const p_jump *)a)->target), depth + 1);   // else walk stops
             break;
         case OP_SET_RT:
             if (memcmp(&s->rt, a, sizeof s->rt)) {
@@ -1905,7 +1934,13 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
         record_chunks(ex, handles, n, &cnt);
     } else {
         if (n) vk_mem_mirror_begin(), vk_usnap_begin(handles, n, fence);
-        for (int i = 0; i < n; i++) walk(ex, nvn_op_first(handles[i]), 0, NULL);
+        for (int i = 0; i < n; i++) {
+            if (vk_rt07_local) {
+                ex->rt07_handles = handles + i + 1;
+                ex->rt07_handle_count = (unsigned)(n - i - 1);
+            }
+            walk(ex, nvn_op_first(handles[i]), 0, NULL);
+        }
     }
     vk_exec_pass_end(ex);
     // frame generation after the frame's window texture (vk_dlaa.c); after a chunked replay every chunk is recorded

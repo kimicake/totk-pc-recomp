@@ -431,13 +431,45 @@ typedef struct {
     uint32_t w, h, nz;         // region extent; nz: slices (3D) or layers
 } Sub;
 
+static int copy_format_supported(const tex_t *tex) {
+    TexVkFormat format;
+    return tex_vk_format(tex->d.format, &format) && format.vk == format.ideal && !format.expand_rgb && !format.astc_bw;
+}
+
+static VkImageAspectFlags copy_aspect(const VkTexImage *img) {
+    if (img->aspect & VK_IMAGE_ASPECT_COLOR_BIT) return VK_IMAGE_ASPECT_COLOR_BIT;
+    return img->aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : 0;
+}
+
+static int copy_rect_fits(uint32_t width, uint32_t height, int64_t x, int64_t y, uint64_t w, uint64_t h) {
+    return x >= 0 && y >= 0 && w && h && (uint64_t)x + w <= width && (uint64_t)y + h <= height;
+}
+
+static int sub_region(const view_t *view, int has_view, const NVNcopyRegion *r, int defaults_to_level, Sub *s) {
+    const VkTexImage *img = s->img;
+    s->level = has_view && view->set_levels ? view->base_level : 0;
+    s->layer0 = has_view && view->set_layers ? view->min_layer : 0;
+    if (s->level >= img->levels || s->level >= 32) return 0;
+    uint32_t lw = max1(img->width >> s->level), lh = max1(img->height >> s->level);
+    int64_t k = img->scale > 1 ? img->scale : 1;
+    int64_t x = r->xoffset * k, y = r->yoffset * k;
+    uint64_t w = r->width > 0 ? (uint64_t)r->width * k : defaults_to_level && x >= 0 && x < lw ? lw - x : 0;
+    uint64_t h = r->height > 0 ? (uint64_t)r->height * k : defaults_to_level && y >= 0 && y < lh ? lh - y : 0;
+    if (x > INT32_MAX || y > INT32_MAX || !copy_rect_fits(lw, lh, x, y, w, h)) return 0;
+    s->x = (int32_t)x, s->y = (int32_t)y, s->z = r->zoffset;
+    s->w = (uint32_t)w, s->h = (uint32_t)h, s->nz = r->depth > 0 ? (uint32_t)r->depth : 1;
+    if (s->z < 0) return 0;
+    uint64_t end = (uint64_t)s->z + s->nz;
+    if (img->type == VK_IMAGE_TYPE_3D) return end <= max1(img->depth >> s->level);
+    return (uint64_t)s->layer0 + end <= img->layers;
+}
+
 // Resolves tex, its view and a copy region to image coordinates. 0 (warned) when the copy cannot be replayed.
 static int sub_resolve(const tex_t *t, const view_t *v, int has_v, const NVNcopyRegion *r, int defaults_to_level,
                        Sub *s) {
     memset(s, 0, sizeof *s);
     if (!t) return 0;
-    TexVkFormat f;
-    if (!tex_vk_format(t->d.format, &f) || f.vk != f.ideal || f.expand_rgb || f.astc_bw) {
+    if (!copy_format_supported(t)) {
         warn_once(W_FORMAT, "copy of format %#x texture (decoded or expanded on upload): skipped", t->d.format);
         return 0;
     }
@@ -447,31 +479,16 @@ static int sub_resolve(const tex_t *t, const view_t *v, int has_v, const NVNcopy
         warn_once(W_FORMAT, "copy of format %#x texture without an image: skipped", t->d.format);
         return 0;
     }
-    const VkTexImage *img = s->img;
-    if (img->aspect & VK_IMAGE_ASPECT_COLOR_BIT) s->aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-    else if (img->aspect == VK_IMAGE_ASPECT_DEPTH_BIT) s->aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
-    else {
+    s->aspect = copy_aspect(s->img);
+    if (!s->aspect) {
         warn_once(W_FORMAT, "copy of depth-stencil format %#x texture: skipped", t->d.format);
         return 0;
     }
-    s->level = has_v && v->set_levels ? v->base_level : 0;
-    s->layer0 = has_v && v->set_layers ? v->min_layer : 0;
-    uint32_t lw = max1(img->width >> s->level), lh = max1(img->height >> s->level);
-    int k = img->scale > 1 ? img->scale : 1;   // a larger shadow map: the game's region in its texels
-    s->x = r->xoffset * k, s->y = r->yoffset * k, s->z = r->zoffset;
-    s->nz = r->depth > 0 ? (uint32_t)r->depth : 1;
-    s->w = r->width > 0 ? (uint32_t)r->width * k : defaults_to_level ? (s->x < (int32_t)lw ? lw - (uint32_t)s->x : 0) : 0;
-    s->h = r->height > 0 ? (uint32_t)r->height * k : defaults_to_level ? (s->y < (int32_t)lh ? lh - (uint32_t)s->y : 0) : 0;
-    int is3d = img->type == VK_IMAGE_TYPE_3D;
-    uint32_t layers = is3d ? 1 : (uint32_t)s->z + s->nz, first = is3d ? 0 : s->layer0;
-    if (s->level >= img->levels || s->x < 0 || s->y < 0 || s->z < 0 || !s->w || !s->h ||
-        (uint64_t)s->x + s->w > lw || (uint64_t)s->y + s->h > lh || first + layers > img->layers ||
-        (is3d && (uint64_t)s->z + s->nz > max1(img->depth >> s->level))) {
-        warn_once(W_REGION, "copy region %d,%d,%d %ux%ux%u outside level %u of a %ux%u texture: skipped", s->x, s->y,
-                  s->z, s->w, s->h, s->nz, s->level, img->width, img->height);
-        return 0;
-    }
-    return 1;
+    if (sub_region(v, has_v, r, defaults_to_level, s)) return 1;
+    warn_once(W_REGION, "copy region %d,%d,%d %dx%dx%d outside level %u of a %ux%u texture: skipped",
+              r->xoffset, r->yoffset, r->zoffset, r->width, r->height, r->depth,
+              s->level, s->img->width, s->img->height);
+    return 0;
 }
 
 static VkImageSubresourceLayers sub_layers(const Sub *s) {
@@ -487,30 +504,38 @@ static VkExtent3D sub_extent(const Sub *s) {
     return (VkExtent3D){s->w, s->h, s->img->type == VK_IMAGE_TYPE_3D ? s->nz : 1};
 }
 
+static int buffer_row_fits(uint64_t row, uint64_t blocks, int block_bytes) {
+    return row >= blocks * (uint64_t)block_bytes && !(row % (uint64_t)block_bytes);
+}
+
 // Buffer side of a texture <-> buffer copy: bytes covered, pitches, Vulkan buffer span (a VRAM mirror when the pool
-// has one).
+// has one). A null copy region checks the span for lookahead without selecting a mirror.
 static int buffer_side(const VkExec *ex, const Sub *s, uint64_t addr, uint64_t *size, VkBufferImageCopy *c,
                        VkMemSpan *span) {
     uint32_t wb = (s->w + (uint32_t)s->bw - 1) / (uint32_t)s->bw, hb = (s->h + (uint32_t)s->bh - 1) / (uint32_t)s->bh;
     uint64_t row = ex->copy_stride > 0 ? (uint64_t)ex->copy_stride : (uint64_t)wb * (uint64_t)s->bpb;
-    if (row % (uint64_t)s->bpb || row < (uint64_t)wb * (uint64_t)s->bpb) {
-        warn_once(W_REGION, "buffer copy row stride %llu does not fit %u blocks of %d bytes: skipped",
-                  (unsigned long long)row, wb, s->bpb);
+    if (!buffer_row_fits(row, wb, s->bpb)) {
+        if (c)
+            warn_once(W_REGION, "buffer copy row stride %llu does not fit %u blocks of %d bytes: skipped",
+                      (unsigned long long)row, wb, s->bpb);
         return 0;
     }
     uint64_t img = row * hb;
     *size = img * (s->nz - 1) + row * (hb - 1) + (uint64_t)wb * (uint64_t)s->bpb;
     VkMemSpan m;
     if (!addr || !vk_mem_resolve(addr, *size, &m) || m.avail < *size) {
-        warn_once(W_BUFFER, "texture copy buffer %#llx (%llu bytes) is not one backed span: skipped",
-                  (unsigned long long)addr, (unsigned long long)*size);
+        if (c)
+            warn_once(W_BUFFER, "texture copy buffer %#llx (%llu bytes) is not one backed span: skipped",
+                      (unsigned long long)addr, (unsigned long long)*size);
         return 0;
     }
-    VK_MEM_PICK(m);
+    if (c) {
+        VK_MEM_PICK(m);
+        *c = (VkBufferImageCopy){.bufferOffset = m.offset, .bufferRowLength = (uint32_t)(row / (uint64_t)s->bpb) * (uint32_t)s->bw,
+                                 .bufferImageHeight = hb * (uint32_t)s->bh, .imageSubresource = sub_layers(s),
+                                 .imageOffset = sub_offset(s), .imageExtent = sub_extent(s)};
+    }
     *span = m;
-    *c = (VkBufferImageCopy){.bufferOffset = m.offset, .bufferRowLength = (uint32_t)(row / (uint64_t)s->bpb) * (uint32_t)s->bw,
-                             .bufferImageHeight = hb * (uint32_t)s->bh, .imageSubresource = sub_layers(s),
-                             .imageOffset = sub_offset(s), .imageExtent = sub_extent(s)};
     return 1;
 }
 
@@ -533,9 +558,68 @@ static void copy_buffer_image(VkExec *ex, const p_copy_b2t *p, int to_image) {
     else vkCmdCopyImageToBuffer(ex->cb, s.img->image, VK_IMAGE_LAYOUT_GENERAL, m.buffer, 1, &c);
     ex->recorded++;
     if (to_image) {
-        if (vk_dump_armed && vk_rt05_shadows) vk_dump_rt05_image_write(ex, s.img);
+        if (vk_dump_armed && (vk_rt05_shadows || vk_rt07_local))
+            vk_dump_lighting_image_write(ex, s.img, c.imageSubresource.mipLevel, c.imageSubresource.baseArrayLayer);
         vk_texture_gpu_written(p->tex);
     } else vk_mem_gpu_wrote(&m, size), note_gpu_write(ex, p->src, size);
+}
+
+static int copy_samples_compatible(const Sub *s, const Sub *d) {
+    return s->img->samples == d->img->samples ||
+           (s->img->samples > 1 && d->img->samples == 1 && s->w == d->w && s->h == d->h && s->img->format == d->img->format);
+}
+
+static int copy_aspects_compatible(const Sub *s, const Sub *d) {
+    return s->aspect == d->aspect &&
+           (s->aspect == VK_IMAGE_ASPECT_COLOR_BIT || s->img->format == d->img->format);
+}
+
+// Lookahead can prove a rejection using cached geometry. Unknown images can become available during replay.
+static int sub_peek(const tex_t *tex, const view_t *view, int has_view, const NVNcopyRegion *region,
+                    Sub *sub, VkTexImage *image) {
+    if (!tex || !tex->mem || !copy_format_supported(tex) ||
+        region->xoffset < 0 || region->yoffset < 0 || region->zoffset < 0)
+        return 0;
+    if (!vk_texture_peek(tex, image)) return -1;
+    *sub = (Sub){.img=image,.aspect=copy_aspect(image)};
+    return sub->aspect && sub_region(view, has_view, region, 1, sub);
+}
+
+// A cached image permits the same buffer admission and byte span as native replay.
+// An image that may become available returns -1 without a proven buffer span.
+int vk_exec_peek_buffer_image_copy(const VkExec *ex, const p_copy_b2t *p, uint64_t *bytes, VkMemSpan *span) {
+    Sub sub;
+    VkTexImage cached;
+    int image = sub_peek(p->tex, &p->view, p->has_view, &p->r, &sub, &cached);
+    if (image < 0) {
+        int bw, bh, bpb = nvn_fmt_bpb(p->tex->d.format, &bw, &bh);
+        if (!p->src || !bpb) return 0;
+        // Explicit pitches can fail even when the image extent is unknown.
+        uint64_t blocks = p->r.width > 0 ? ((uint64_t)p->r.width + (uint32_t)bw - 1) / (uint32_t)bw : 0;
+        if (ex->copy_stride > 0 && !buffer_row_fits((uint64_t)ex->copy_stride, blocks, bpb)) return 0;
+        if (p->r.width <= 0 || p->r.height <= 0) return -1;
+        uint64_t size = vk_exec_image_copy_buffer_size(ex, p);
+        VkMemSpan guess;
+        return !size || (vk_mem_resolve(p->src, size, &guess) && guess.avail >= size) ? -1 : 0;
+    }
+    if (!image || cached.scale > 1) return 0;
+    sub.bpb = nvn_fmt_bpb(p->tex->d.format, &sub.bw, &sub.bh);
+    return sub.bpb && buffer_side(ex, &sub, p->src, bytes, NULL, span);
+}
+
+int vk_exec_image_copy_may_record(const VkExec *ex, uint32_t op, const void *payload) {
+    Sub src, dst;
+    VkTexImage source, destination;
+    if (op == OP_COPY_T2T) {
+        const p_copy_t2t *p = payload;
+        int s = sub_peek(p->src, &p->sv, p->has_sv, &p->sr, &src, &source);
+        int d = sub_peek(p->dst, &p->dv, p->has_dv, &p->dr, &dst, &destination);
+        if (!s || !d) return 0;
+        return s < 0 || d < 0 || (copy_samples_compatible(&src, &dst) && copy_aspects_compatible(&src, &dst));
+    }
+    VkMemSpan span;
+    uint64_t size;
+    return vk_exec_peek_buffer_image_copy(ex, payload, &size, &span) != 0;
 }
 
 static void copy_t2t(VkExec *ex, const p_copy_t2t *p) {
@@ -545,11 +629,11 @@ static void copy_t2t(VkExec *ex, const p_copy_t2t *p) {
     d.nz = s.nz;
     int same_size = s.w == d.w && s.h == d.h;
     int same_format = s.img->format == d.img->format;
-    if (s.img->samples != d.img->samples && !(s.img->samples > 1 && d.img->samples == 1 && same_size && same_format)) {
+    if (!copy_samples_compatible(&s, &d)) {
         warn_once(W_COPY, "texture copy between %u and %u samples: skipped", s.img->samples, d.img->samples);
         return;
     }
-    if (s.aspect != d.aspect || (s.aspect != VK_IMAGE_ASPECT_COLOR_BIT && !same_format)) {
+    if (!copy_aspects_compatible(&s, &d)) {
         warn_once(W_COPY, "texture copy between formats %#x and %#x: skipped", p->src->d.format, p->dst->d.format);
         return;
     }
@@ -574,29 +658,55 @@ static void copy_t2t(VkExec *ex, const p_copy_t2t *p) {
                        linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
     ex->recorded++;
-    if (vk_dump_armed && vk_rt05_shadows) vk_dump_rt05_image_write(ex, d.img);
+    if (vk_dump_armed && (vk_rt05_shadows || vk_rt07_local))
+        vk_dump_lighting_image_write(ex, d.img, dl.mipLevel, dl.baseArrayLayer);
     vk_texture_gpu_written(p->dst);
 }
 
 // ---- buffer to buffer
+
+static uint64_t copy_b2b_chunk(uint64_t src, uint64_t dst, uint64_t left, VkMemSpan *s, VkMemSpan *d) {
+    if (!vk_mem_resolve(src, 1, s) || !vk_mem_resolve(dst, 1, d)) return 0;
+    uint64_t n = left < s->avail ? left : s->avail;
+    return n < d->avail ? n : d->avail;
+}
+
+static int copy_b2b_offsets_overlap(const VkMemSpan *s, const VkMemSpan *d, uint64_t n) {
+    return (s->offset < d->offset ? d->offset - s->offset : s->offset - d->offset) < n;
+}
+
+static int copy_b2b_overlap(const VkMemSpan *s, const VkMemSpan *d, uint64_t n) {
+    return s->buffer == d->buffer && copy_b2b_offsets_overlap(s, d, n);
+}
+
+uint64_t vk_exec_buffer_copy_write(uint64_t src, uint64_t dst, uint64_t left, VkMemSpan *span, int *admitted) {
+    VkMemSpan source;
+    uint64_t n = copy_b2b_chunk(src, dst, left, &source, span);
+    *admitted = 0;
+    if (!n) return 0;
+    // Import mode uses the resolved buffers. A pool's mirror keeps its buffer offsets.
+    int fixed_backing = !vk_mirror_on || source.pool == span->pool;
+    if (fixed_backing && copy_b2b_overlap(&source, span, n)) return 0;
+    *admitted = fixed_backing || !copy_b2b_offsets_overlap(&source, span, n);
+    return n;
+}
 
 static void copy_b2b(VkExec *ex, const p_copy_b2b *p) {
     uint64_t src = p->src, dst = p->dst, left = p->size;
     int started = 0;
     while (left) {
         VkMemSpan s, d;
-        if (!vk_mem_resolve(src, 1, &s) || !vk_mem_resolve(dst, 1, &d)) {
+        uint64_t n = copy_b2b_chunk(src, dst, left, &s, &d);
+        if (!n) {
             warn_once(W_BUFFER, "buffer copy %#llx -> %#llx (%llu bytes) leaves backed memory: rest skipped",
                       (unsigned long long)p->src, (unsigned long long)p->dst, (unsigned long long)p->size);
             break;
         }
-        uint64_t n = left < s.avail ? left : s.avail;
-        if (n > d.avail) n = d.avail;
         VK_MEM_PICK(s);
         VK_MEM_PICK(d);
         VK_AHEAD_READ(s, src, n, VK_MUSE_COPY_SRC);
         VK_AHEAD_READ(d, dst, n, VK_MUSE_GPU_WRITE);
-        if (s.buffer == d.buffer && s.offset < d.offset + n && d.offset < s.offset + n) {
+        if (copy_b2b_overlap(&s, &d, n)) {
             warn_once(W_OVERLAP, "buffer copy %#llx -> %#llx overlaps within one buffer: skipped",
                       (unsigned long long)p->src, (unsigned long long)p->dst);
             break;
@@ -617,6 +727,18 @@ static void copy_b2b(VkExec *ex, const p_copy_b2b *p) {
 // barrier, so the value lands after earlier work, as NVN's semaphore release does; CPU-visible ranges go to
 // vk_guest_written at the fence, as copies do. Works in CPU-invisible pools.
 
+static int clear_buf_span(uint64_t dst, VkMemSpan *span) {
+    return vk_mem_resolve(dst, 1, span) && !(span->offset & 3);
+}
+
+static uint64_t clear_buf_chunk(uint64_t left, const VkMemSpan *span) {
+    return left < span->avail ? left : span->avail & ~3ull;
+}
+
+uint64_t vk_exec_buffer_fill_write(uint64_t dst, uint64_t left, VkMemSpan *span) {
+    return !((dst | left) & 3) && clear_buf_span(dst, span) ? clear_buf_chunk(left, span) : 0;
+}
+
 static void clear_buf(VkExec *ex, const p_clear_buf *p) {
     if ((p->addr | p->size) & 3) {
         warn_once(W_BUFFER, "buffer fill at %#llx of %llu bytes is not 4-byte aligned: skipped", (unsigned long long)p->addr,
@@ -627,12 +749,12 @@ static void clear_buf(VkExec *ex, const p_clear_buf *p) {
     int started = 0;
     while (left) {
         VkMemSpan d;
-        if (!vk_mem_resolve(dst, 1, &d) || d.offset % 4) {
+        if (!clear_buf_span(dst, &d)) {
             warn_once(W_BUFFER, "buffer fill at %#llx (%llu bytes) leaves backed memory: rest skipped",
                       (unsigned long long)p->addr, (unsigned long long)p->size);
             break;
         }
-        uint64_t n = left < d.avail ? left : d.avail & ~3ull;
+        uint64_t n = clear_buf_chunk(left, &d);
         if (!n) break;
         if (!started) vk_exec_pass_end(ex), vk_exec_barrier(ex), started = 1;
         VK_MEM_PICK(d);
@@ -663,29 +785,43 @@ static int int_format(VkFormat f) {
 
 // Whole levels only (vkCmdClear*Image has no rectangle); partial regions, channel masks and a view that reinterprets
 // the format are skipped (MacNativeGames does not replay them either, nvn_mtl.m).
+static int clear_tex_admitted(const p_clear_tex *p, const Sub *s, int warn) {
+    const VkTexImage *img = s->img;
+    uint32_t lw = max1(img->width >> s->level), lh = max1(img->height >> s->level);
+    int reformat = p->has_view && p->view.set_format && p->view.format != p->tex->d.format;
+    if (s->x || s->y || s->w != lw || s->h != lh || (p->mask & 0xf) != 0xf || reformat ||
+        (img->type == VK_IMAGE_TYPE_3D && (s->z || s->nz != max1(img->depth >> s->level)))) {
+        if (warn)
+            warn_once(W_CLEAR, "texture clear of region %d,%d %ux%u mask %#x (level %ux%u, view format change %d): skipped",
+                      s->x, s->y, s->w, s->h, p->mask, lw, lh, reformat);
+        return 0;
+    }
+    if ((img->aspect & VK_IMAGE_ASPECT_COLOR_BIT) && int_format(img->format) != (p->is_uint != 0)) {
+        if (warn)
+            warn_once(W_CLEAR, "texture clear value kind (uint %d) does not match format %d: skipped", p->is_uint, (int)img->format);
+        return 0;
+    }
+    return 1;
+}
+
+int vk_exec_texture_clear_may_record(const p_clear_tex *p) {
+    Sub sub;
+    VkTexImage image;
+    int cached = sub_peek(p->tex, &p->view, p->has_view, &p->r, &sub, &image);
+    return cached < 0 || (cached && clear_tex_admitted(p, &sub, 0));
+}
+
 static void clear_tex(VkExec *ex, const p_clear_tex *p) {
     const tex_t *t = p->tex;
     if (!t) return;
     Sub s;
-    if (!sub_resolve(t, &p->view, p->has_view, &p->r, 1, &s)) return;
+    if (!sub_resolve(t, &p->view, p->has_view, &p->r, 1, &s) || !clear_tex_admitted(p, &s, 1)) return;
     const VkTexImage *img = s.img;
     int is3d = img->type == VK_IMAGE_TYPE_3D;
-    uint32_t lw = max1(img->width >> s.level), lh = max1(img->height >> s.level);
-    int reformat = p->has_view && p->view.set_format && p->view.format != t->d.format;
-    if (s.x || s.y || s.w != lw || s.h != lh || (p->mask & 0xf) != 0xf || reformat ||
-        (is3d && (s.z || s.nz != max1(img->depth >> s.level)))) {
-        warn_once(W_CLEAR, "texture clear of region %d,%d %ux%u mask %#x (level %ux%u, view format change %d): skipped",
-                  s.x, s.y, s.w, s.h, p->mask, lw, lh, reformat);
-        return;
-    }
     VkImageSubresourceRange rng = {img->aspect, s.level, 1, is3d ? 0 : s.layer0 + (uint32_t)s.z, is3d ? 1 : s.nz};
     if (img->aspect & VK_IMAGE_ASPECT_COLOR_BIT) {
         rng.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         VkClearColorValue cv;
-        if (int_format(img->format) != (p->is_uint != 0)) {
-            warn_once(W_CLEAR, "texture clear value kind (uint %d) does not match format %d: skipped", p->is_uint, (int)img->format);
-            return;
-        }
         memcpy(&cv, &p->c, sizeof cv);
         vk_exec_pass_end(ex);
         vk_exec_barrier(ex);
@@ -700,7 +836,8 @@ static void clear_tex(VkExec *ex, const p_clear_tex *p) {
         vkCmdClearDepthStencilImage(ex->cb, img->image, VK_IMAGE_LAYOUT_GENERAL, &dv, 1, &rng);
     }
     ex->recorded++;
-    if (vk_dump_armed && vk_rt05_shadows) vk_dump_rt05_image_write(ex, img);
+    if (vk_dump_armed && (vk_rt05_shadows || vk_rt07_local))
+        vk_dump_lighting_image_write(ex, img, rng.baseMipLevel, rng.baseArrayLayer);
     vk_texture_gpu_written(t);
 }
 
@@ -716,7 +853,9 @@ void vk_exec_op_xfer(VkExec *ex, uint32_t op, const void *payload) {
     case OP_REPORT_COUNTER: report_counter(ex, payload); break;
     case OP_RESET_COUNTER: reset_counter(ex, payload); break;
     case OP_CLEAR_BUF: clear_buf(ex, payload); break;
-    case OP_RENDER_ENABLE: ex->render_disabled = !((const p_flag *)payload)->value; break;
+    case OP_RENDER_ENABLE:
+        ex->render_disabled = !((const p_flag *)payload)->value;
+        break;
     case OP_RENDER_COND:
         ex->render_cond = *(const p_render_cond *)payload;
         ex->has_render_cond = 1;
@@ -738,6 +877,30 @@ int vk_exec_xfer_revive(uint32_t op, const void *payload, uint32_t pos) {
     return 0;
 }
 
+uint64_t vk_exec_image_copy_buffer_size(const VkExec *ex, const p_copy_b2t *p) {
+    // The buffer side of copy_buffer_image inferred from the native texture descriptor.
+    const tex_t *t = p->tex;
+    int bw, bh, bpb = t ? nvn_fmt_bpb(t->d.format, &bw, &bh) : 0;
+    if (!bpb) return 0;
+    uint32_t level = p->has_view && p->view.set_levels ? p->view.base_level : 0;
+    const NVNcopyRegion *r = &p->r;
+    if (level >= 32 || r->xoffset < 0 || r->yoffset < 0 || r->zoffset < 0) return 0;
+    uint32_t lw = max1(t->d.width >> level), lh = max1(t->d.height >> level);
+    uint32_t w = r->width > 0 ? (uint32_t)r->width : (uint32_t)r->xoffset < lw ? lw - (uint32_t)r->xoffset : 0;
+    uint32_t h = r->height > 0 ? (uint32_t)r->height : (uint32_t)r->yoffset < lh ? lh - (uint32_t)r->yoffset : 0;
+    uint32_t nz = r->depth > 0 ? (uint32_t)r->depth : 1;
+    if (!copy_rect_fits(lw, lh, r->xoffset, r->yoffset, w, h)) return 0;
+    uint64_t wb = ((uint64_t)w + (uint32_t)bw - 1) / (uint32_t)bw;
+    uint64_t hb = ((uint64_t)h + (uint32_t)bh - 1) / (uint32_t)bh;
+    if (!wb || !hb) return 0;
+    uint64_t tail = wb * (uint64_t)bpb;
+    uint64_t row = ex->copy_stride > 0 ? (uint64_t)ex->copy_stride : tail;
+    if (!buffer_row_fits(row, wb, bpb)) return 0;
+    uint64_t rows = hb * nz - 1;
+    if (tail > UINT64_MAX - p->src || rows > (UINT64_MAX - p->src - tail) / row) return 0;
+    return row * rows + tail;
+}
+
 uint64_t vk_exec_xfer_written(const VkExec *ex, uint32_t op, const void *payload, uint64_t *addr) {
     VkMemSpan m;
     if (op == OP_COPY_B2B) {
@@ -748,29 +911,18 @@ uint64_t vk_exec_xfer_written(const VkExec *ex, uint32_t op, const void *payload
     if (op == OP_CLEAR_BUF) {
         const p_clear_buf *p = payload;
         *addr = p->addr;
-        return (p->addr | p->size) & 3 || !vk_mem_resolve(p->addr, 1, &m) ? 0 : p->size;
+        return (p->addr | p->size) & 3 || !vk_mem_resolve(p->addr, 1, &m) || (m.offset & 3) ? 0 : p->size;
     }
-    // COPY_T2B: the buffer side of copy_buffer_image from the texture descriptor (sub_resolve, buffer_side)
     const p_copy_b2t *p = payload;
-    const tex_t *t = p->tex;
-    int bw, bh, bpb = t ? nvn_fmt_bpb(t->d.format, &bw, &bh) : 0;
     *addr = p->src;
-    if (!bpb) return 0;
-    uint32_t level = p->has_view && p->view.set_levels ? p->view.base_level : 0;
-    uint32_t lw = max1((uint32_t)t->d.width >> level), lh = max1((uint32_t)t->d.height >> level);
-    const NVNcopyRegion *r = &p->r;
-    uint32_t w = r->width > 0 ? (uint32_t)r->width : r->xoffset < (int32_t)lw ? lw - (uint32_t)r->xoffset : 0;
-    uint32_t h = r->height > 0 ? (uint32_t)r->height : r->yoffset < (int32_t)lh ? lh - (uint32_t)r->yoffset : 0;
-    uint32_t nz = r->depth > 0 ? (uint32_t)r->depth : 1;
-    uint32_t wb = (w + (uint32_t)bw - 1) / (uint32_t)bw, hb = (h + (uint32_t)bh - 1) / (uint32_t)bh;
-    if (!wb || !hb) return 0;
-    uint64_t row = ex->copy_stride > 0 ? (uint64_t)ex->copy_stride : (uint64_t)wb * (uint64_t)bpb;
-    return row * hb * (nz - 1) + row * (hb - 1) + (uint64_t)wb * (uint64_t)bpb;
+    return vk_exec_image_copy_buffer_size(ex, p);
 }
 
 int vk_exec_xfer_scan(VkExec *ex, uint32_t op, const void *payload) {
     switch (op) {
-    case OP_RENDER_ENABLE: ex->render_disabled = !((const p_flag *)payload)->value; break;
+    case OP_RENDER_ENABLE:
+        ex->render_disabled = !((const p_flag *)payload)->value;
+        break;
     case OP_RENDER_COND: {
         int on = cond_enabled(payload);
         ex->render_cond = *(const p_render_cond *)payload;

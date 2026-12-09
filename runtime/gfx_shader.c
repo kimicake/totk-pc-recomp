@@ -620,8 +620,8 @@ const GfxShader *gfx_shader_capture_variant(const GfxShader *source, const uint3
     return variant ? mem_insert(variant) : NULL;
 }
 
-const GfxShader *gfx_shader_coverage_variant(const GfxShader *source, const uint32_t *spirv, size_t words,
-                                             uint16_t binding) {
+const GfxShader *gfx_shader_storage_variant(const GfxShader *source, const uint32_t *spirv, size_t words,
+                                            uint16_t binding, int slot, int writes) {
     for (int kind = 0; kind < GFX_RES_KINDS; kind++) {
         for (int i = 0; i < source->nres[kind]; i++)
             if (source->res[kind][i].binding == binding) return NULL;
@@ -634,8 +634,8 @@ const GfxShader *gfx_shader_coverage_variant(const GfxShader *source, const uint
         shader_free(variant);
         return NULL;
     }
-    res[count] = (GfxShaderRes){.binding = binding, .slot = GFX_SSBO_RT05_COVERAGE,
-                               .flags = 1, .cbuf_slot = -1, .count = 1};
+    res[count] = (GfxShaderRes){.binding = binding, .slot = slot,
+                               .flags = writes != 0, .cbuf_slot = -1, .count = 1};
     variant->res[GFX_RES_SSBO] = res;
     variant->nres[GFX_RES_SSBO] = count + 1;
     return mem_insert(variant);

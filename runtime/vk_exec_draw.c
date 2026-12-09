@@ -1890,8 +1890,8 @@ static void tex_info_full(VkExec *ex, const GfxShaderRes *r, uint64_t h, int sto
         if (img && storage) {
             vk_texture_storage_bound_locked(img);
             // Use the image selected for this descriptor while the slot remains locked.
-            if (view && (r->flags & 4) && vk_dump_armed && vk_rt05_shadows)
-                vk_dump_rt05_image_write(ex, img);
+            if (view && (r->flags & 4) && vk_dump_armed && (vk_rt05_shadows || vk_rt07_local))
+                vk_dump_lighting_image_write(ex, img, 0, 0);
         }
         if (img && !storage && ex->nfbl && in_fbl(ex, img->image)) layout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
         if (!storage && !separate) {
@@ -3040,6 +3040,8 @@ static int bind_resources(VkExec *ex, const VkPipeInfo *info, const uint64_t *bg
             if (r->slot == GFX_SSBO_RT05_COVERAGE) {
                 coverage_desc = o;
                 o->buffer = zero_info(sizeof(uint32_t));
+            } else if (r->slot == GFX_SSBO_RT07_SCENE) {
+                o->buffer = vk_rt07_scene_binding();
             } else {
                 for (uint32_t k = 0; k < cnt; k++) BI_CUR(k), o[k].buffer = ssbo_info(ex, st, r, r->flags & 1);
             }
@@ -3462,7 +3464,7 @@ static int pipe_memo_on(void) {
 
 // barrier_merge (vk_exec.c barrier_merges). A shader that may write a storage buffer or image: a written SSBO (flags
 // bit 0) or any storage image. gfx_shader_resources only reads the shader's parsed arrays.
-static int shader_may_write_storage(const GfxShader *sh) {
+int vk_exec_shader_may_write_storage(const GfxShader *sh) {
     const GfxShaderRes *r;
     if (!sh) return 0;
     if (gfx_shader_resources(sh, GFX_RES_IMG, &r)) return 1;
@@ -3732,7 +3734,7 @@ static int anv_vs_barrier(void) {
 }
 
 // Pass, shaders, pipeline, fixed state and resources for a draw. 0: the draw is skipped.
-enum { DRAW_READY = 1, DRAW_RT05_COMPOSITE, DRAW_RT05_CLASS_TRACKED };
+enum { DRAW_READY = 1, DRAW_RT05_COMPOSITE, DRAW_RT05_CLASS_TRACKED, DRAW_RT07_POINT };
 static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart, const p_draw_idx *indexed,
                         int verified_packet) {
     VkExecDraw *D = ex->draw;
@@ -3742,7 +3744,7 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart, const 
     if (ex->pass_noatt) {   // no attachment: the pass covers this draw's viewport or scissor, reopened when it needs more
         uint32_t w, h;
         vk_exec_noatt_dims(ex, &w, &h);
-        if (ex->in_pass && (w > ex->pass_w || h > ex->pass_h)) vk_exec_pass_end(ex);
+        if (ex->in_pass && vk_exec_noatt_extent_grows(w, h, ex->pass_w, ex->pass_h)) vk_exec_pass_end(ex);
         if (!ex->in_pass) ex->rt_resolved = 0;
     }
     if (!ex->in_pass) ex->dirty |= VK_EXEC_DIRTY_VIEWPORT | VK_EXEC_DIRTY_SCISSOR;
@@ -3854,12 +3856,28 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart, const 
         } else {
             // A camera transition can first expose this caster during the RT05 burst.
             // Queue a missing variant without waiting; this draw uses raster until the worker finishes.
-            capture_pipe = vk_pipeline_graphics_capture(&variant, &capture_info, capture && vk_rt05_shadows);
+            capture_pipe = vk_pipeline_graphics_capture(&variant, &capture_info, capture && (vk_rt05_shadows || vk_rt07_local));
             if (capture_pipe) {
                 s = variant;
                 sp = &s;
                 vs = capture_vs;
                 pg_hit = D->B.st_pm = 0;
+            }
+        }
+    }
+    int rt07_point = 0;
+    if (vk_rt07_local && !capture_pipe && (capture || vk_rt03_warm) && ex->pass_w == 800 && ex->pass_h == 448) {
+        const GfxShader *point = vk_rt07_point_shader(ex, sp, indexed, draw_viewport(ex));
+        if (point) {
+            VkPipeState variant = *sp;
+            variant.fs = point;
+            VkPipeline ready = vk_pipeline_graphics_capture(&variant, &capture_info, 1);
+            if (ready && capture && vk_rt07_point_ready(ex->fr.draws_seen)) {
+                capture_pipe = ready;
+                s = variant;
+                sp = &s;
+                pg_hit = D->B.st_pm = 0;
+                rt07_point = 1;
             }
         }
     }
@@ -4061,7 +4079,7 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart, const 
     repeat_stats(ex, info);
     if (bim) bi_gt(ex, bgt), bi_gb(ex, bgb);
     if (bim == 2) bi_census(ex, info, sp, bgt, bgb, bsg, sm_hit);   // on counts nothing: it is what gets timed
-    const p_draw_idx *lighting = vk_rt05_shadows && !verified_packet ? NULL : indexed;
+    const p_draw_idx *lighting = (vk_rt05_shadows || (vk_rt07_local && capture)) && !verified_packet ? NULL : indexed;
     int rt05_bound = bind_resources(ex, info, bim ? bgt : NULL, bgb, lighting, coverage_variant);
     if (fbl & ex->fb_dirty) feedback_barrier(ex);
     else if (ex->in_pass && anv_vs_barrier() && gfx_shader_resources(vs, GFX_RES_SSBO, &(const GfxShaderRes *){0}))
@@ -4069,14 +4087,16 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart, const 
     feedback_written(ex, sp);
     bind_vertex_buffers(ex);
     if (vk_dump_armed) {
-        VkViewport viewport = capture && vk_rt05_shadows ? draw_viewport(ex) : (VkViewport){0};
+        VkViewport viewport = (capture && vk_rt05_shadows) || (ex->pass_w == 800 && ex->pass_h == 448) ?
+                              draw_viewport(ex) : (VkViewport){0};
         vk_dump_draw(ex, sp, p, info, viewport, lighting, rt05_bound == VK_RT05_REPLACED);
     }
     if (vk_hdr_track) vk_hdr_draw(ex, info);
     vk_exec_oq_draw(ex);
     if (bim) bi_done(ex, info, sp, bgt, bgb, bsg);
     // barrier_merge: noted last, in the pass the draw is recorded in (bind_resources may restart the pass, ub_written)
-    if (ex->bmerge && !ex->pass_storage && (shader_may_write_storage(vs) || shader_may_write_storage(fs))) ex->pass_storage = 1;
+    if (ex->bmerge && !ex->pass_storage && (vk_exec_shader_may_write_storage(vs) || vk_exec_shader_may_write_storage(fs))) ex->pass_storage = 1;
+    if (rt07_point) return DRAW_RT07_POINT;
     if (rt05_bound == VK_RT05_COVERED) return DRAW_RT05_COMPOSITE;
     if (rt05_bound == VK_RT05_UNVERIFIED_CLASS) return DRAW_RT05_CLASS_TRACKED;
     return DRAW_READY;
@@ -4955,6 +4975,26 @@ VkDescriptorBufferInfo vk_exec_uniform_descriptor(VkExec *ex, int gfx_stage, int
     return (VkDescriptorBufferInfo){0};
 }
 
+VkDescriptorBufferInfo vk_exec_storage_descriptor(VkExec *ex, int stage, int slot, uint64_t bytes) {
+    const VkPipeInfo *info = ex->draw->PM.info;
+    if (!info || !ex->draw->PM.valid) return (VkDescriptorBufferInfo){0};
+    const VkDescSlot *descs = bind_inc_mode() ? ex->draw->BI.d : ex->draw->d;
+    uint32_t index = 0;
+    for (uint32_t i = 0; i < info->n_bindings; i++) {
+        const VkPipeBinding *binding = &info->bindings[i];
+        uint32_t count = binding->count ? binding->count : 1;
+        int ubo;
+        if (binding->stage == stage && binding->kind == GFX_RES_SSBO && binding->res &&
+            count == 1 && ssbo_slot(binding->res, nvn_stage_of(stage), &ubo) == slot && !ubo) {
+            const VkDescriptorBufferInfo got = descs[index].buffer;
+            if (got.buffer && got.buffer != Z.zbuf && got.range >= bytes) return got;
+            break;
+        }
+        index += count;
+    }
+    return (VkDescriptorBufferInfo){0};
+}
+
 static int view_belongs_to_image(const ViewNode *views, VkImageView view, uint32_t *mapping) {
     for (const ViewNode *entry = views; entry; entry = entry->next) {
         if (entry->view != view) continue;
@@ -4978,7 +5018,7 @@ const VkTexImage *vk_exec_bound_sampled_locked(VkExec *ex, int stage, int slot, 
             slot >= binding->res->slot && slot - binding->res->slot < (int)count) {
             VkDescriptorImageInfo image = descs[index + slot - binding->res->slot].image;
             uint64_t handle = ex->tex[nvn_stage_of(stage)][slot];
-            const VkTexImage *texture = vk_texture_cached_slot_locked(NVN_HANDLE_TEX(handle));
+            const VkTexImage *texture = vk_texture_cached_slot_locked(NVN_HANDLE_TEX(handle), NULL);
             // A guest thread can register a new slot after the descriptor was bound.
             if (!texture || !views_by_image.klen ||
                 !view_belongs_to_image(nvn_hm_get(&views_by_image, &texture->image), image.imageView, mapping))
@@ -5035,13 +5075,19 @@ static VkSceneVertexInput capture_joint_input(const VkExecDraw *draw) {
                                 draw->B.st.vstream[stream].stride};
 }
 
-static int resolve_draw_indices(const p_draw_idx *d, uint64_t bytes, uint32_t index_size, VkMemSpan *span) {
-    if (!vk_mem_resolve(d->ibuf, bytes, span))
-        return warn_once(W_INDEX, "index buffer %#llx is not backed: draws with it are skipped", (unsigned long long)d->ibuf), 0;
-    if (d->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE && span->alloc)
-        return warn_once(W_INDEX, "byte indices in device-local memory: draw skipped"), 0;
-    if (span->offset % index_size)
-        return warn_once(W_INDEX, "index buffer %#llx is not aligned to its index size: draw skipped", (unsigned long long)d->ibuf), 0;
+int vk_exec_resolve_draw_indices(const p_draw_idx *d, uint64_t bytes, uint32_t index_size, VkMemSpan *span, int report) {
+    if (!vk_mem_resolve(d->ibuf, bytes, span)) {
+        if (report) warn_once(W_INDEX, "index buffer %#llx is not backed: draws with it are skipped", (unsigned long long)d->ibuf);
+        return 0;
+    }
+    if (d->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE && span->alloc) {
+        if (report) warn_once(W_INDEX, "byte indices in device-local memory: draw skipped");
+        return 0;
+    }
+    if (span->offset % index_size) {
+        if (report) warn_once(W_INDEX, "index buffer %#llx is not aligned to its index size: draw skipped", (unsigned long long)d->ibuf);
+        return 0;
+    }
     return 1;
 }
 
@@ -5074,9 +5120,9 @@ static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
     uint32_t index_size = isize[d->itype];
     uint64_t bytes = (uint64_t)d->count * index_size;
     VkMemSpan sp;
-    // RT05 observes lighting inputs during preparation. Rejected indexed draws must never reach those hooks.
-    int early_indices = geometry && vk_rt05_shadows;
-    if (early_indices && !resolve_draw_indices(d, bytes, index_size, &sp)) {
+    // The ray diagnostics observe lighting inputs during preparation. Rejected indexed draws must never reach those hooks.
+    int early_indices = geometry && (vk_rt05_shadows || vk_rt07_local);
+    if (early_indices && !vk_exec_resolve_draw_indices(d, bytes, index_size, &sp, 1)) {
         vk_scene_capture_skip(ex, VK_SCENE_RANGE);
         return;
     }
@@ -5084,7 +5130,7 @@ static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
     int prepared = prepare_draw(ex, d->prim, d->count, restart, d, verified_packet);
     if (!prepared) return;
     ex->fr.draws++;
-    if (!early_indices && !resolve_draw_indices(d, bytes, index_size, &sp)) {
+    if (!early_indices && !vk_exec_resolve_draw_indices(d, bytes, index_size, &sp, 1)) {
         if (geometry) vk_scene_capture_skip(ex, VK_SCENE_RANGE);
         return;
     }
@@ -5117,9 +5163,14 @@ static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
             coverage = vk_sun_composite_query();
             vkCmdBeginQuery(ex->cb, coverage, 0, 0);
         }
+        if (prepared == DRAW_RT07_POINT) vk_rt07_point_timestamp(ex, 0);
         vkCmdDrawIndexed(ex->cb, (uint32_t)d->count, d->instances > 0 ? (uint32_t)d->instances : 1, 0, d->base_vertex,
                          (uint32_t)d->base_instance);
         ex->recorded++;
+        if (prepared == DRAW_RT07_POINT) {
+            vk_rt07_point_timestamp(ex, 1);
+            vk_rt07_point_recorded();
+        }
         if (coverage) {
             vkCmdEndQuery(ex->cb, coverage, 0);
             ex->recorded += 2;
@@ -5130,19 +5181,36 @@ static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
     if (d->itype != NVN_INDEX_TYPE_UNSIGNED_BYTE) mvobj_draw(ex, d, sp.buffer, sp.offset);
 }
 
+int vk_exec_resolve_indirect(uint64_t address, uint64_t bytes, VkMemSpan *span) {
+    return vk_mem_resolve(address, bytes, span) && !(span->offset % 4);
+}
+
+int vk_exec_resolve_draw_indirect(const p_draw_idx_ind *d, VkMemSpan *args, VkMemSpan *indices, int report) {
+    if (d->itype != NVN_INDEX_TYPE_UNSIGNED_SHORT && d->itype != NVN_INDEX_TYPE_UNSIGNED_INT) {
+        if (report) warn_once(W_INDEX, "indirect draw with index type %d: skipped", d->itype);
+        return 0;
+    }
+    if (!vk_exec_resolve_indirect(d->ind, sizeof(VkDrawIndexedIndirectCommand), args)) {
+        if (report) warn_once(W_INDIRECT, "indirect draw arguments at %#llx are not backed or not aligned: draws skipped",
+                              (unsigned long long)d->ind);
+        return 0;
+    }
+    if (!vk_mem_resolve(d->ibuf, 1, indices) || indices->offset % (d->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT ? 2 : 4)) {
+        if (report) warn_once(W_INDEX, "index buffer %#llx is not backed or not aligned: indirect draws skipped",
+                              (unsigned long long)d->ibuf);
+        return 0;
+    }
+    return 1;
+}
+
 // DrawElementsIndirect: the arguments are read by the GPU from the pool buffer (they are often written by an earlier
 // dispatch), as nxnative nvn_mtl.m does. The base instance stays out of c0 (0x644): c0 cannot be patched by a transfer
 // inside a pass; gl_BaseInstance of the Vulkan draw is the argument's. Byte indices need the count to be widened: skipped.
 static void op_draw_idx_ind(VkExec *ex, const p_draw_idx_ind *d) {
     VkExecDraw *D = ex->draw;
     D->c0_binst = 0;
-    if (d->itype != NVN_INDEX_TYPE_UNSIGNED_SHORT && d->itype != NVN_INDEX_TYPE_UNSIGNED_INT)
-        return warn_once(W_INDEX, "indirect draw with index type %d: skipped", d->itype);
     VkMemSpan ib, ip;
-    if (!vk_mem_resolve(d->ind, sizeof(VkDrawIndexedIndirectCommand), &ip) || ip.offset % 4)
-        return warn_once(W_INDIRECT, "indirect draw arguments at %#llx are not backed or not aligned: draws skipped", (unsigned long long)d->ind);
-    if (!vk_mem_resolve(d->ibuf, 1, &ib) || ib.offset % (d->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT ? 2 : 4))
-        return warn_once(W_INDEX, "index buffer %#llx is not backed or not aligned: indirect draws skipped", (unsigned long long)d->ibuf);
+    if (!vk_exec_resolve_draw_indirect(d, &ip, &ib, 1)) return;
     int prepared = prepare_draw(ex, d->prim, 0x7fffffff, restart_for(ex, d->prim, d->itype), NULL, 0);
     if (!prepared) return;
     ex->fr.draws++;
@@ -5263,7 +5331,7 @@ static void op_dispatch_ind(VkExec *ex, const p_dispatch_ind *d) {
     VkExecDraw *D = ex->draw;
     if (!ex->prog) return warn_once(W_PROGRAM, "a dispatch without a bound program is skipped");
     VkMemSpan ip;
-    if (!vk_mem_resolve(d->ind, sizeof(VkDispatchIndirectCommand), &ip) || ip.offset % 4)
+    if (!vk_exec_resolve_indirect(d->ind, sizeof(VkDispatchIndirectCommand), &ip))
         return warn_once(W_INDIRECT, "indirect dispatch arguments at %#llx are not backed or not aligned: skipped", (unsigned long long)d->ind);
     cb_res(ex);
     dummies_init();
@@ -5321,8 +5389,12 @@ static void op_dispatch_ind(VkExec *ex, const p_dispatch_ind *d) {
 //   recording on several threads at once neither share nor could fill in order. Its fence never matches OV.fence, so
 //   ub_bind, ub_written, ov_at and vk_exec_ub_flush leave its chunks alone.
 
+static int ov_config_mode(void) {
+    return OV.mode < 0 ? rt_knob("UB_OVERLAY", "1") : OV.mode;
+}
+
 static int ov_on(void) {
-    if (OV.mode < 0) OV.mode = rt_knob("UB_OVERLAY", "1");
+    OV.mode = ov_config_mode();
     return RT_KNOB_ON(OV.mode);
 }
 
@@ -5382,6 +5454,15 @@ static int ov_foreign_hits(uint64_t lo, uint64_t hi) {
     return 0;
 }
 
+int vk_exec_ub_overlay_blocked(const VkExec *ex, uint64_t addr, uint64_t size) {
+    int mode = ov_config_mode();
+    return !RT_KNOB_ON(mode) || (OV.fence == ex->fence && ov_foreign_hits(addr, addr + size));
+}
+
+int vk_exec_ub_tracks_foreign_writes(const VkExec *ex, int after_update) {
+    return !ex->chunked && (after_update ? ov_config_mode() : OV.mode) > 0;
+}
+
 // The overlays over [lo, hi) no longer hold the newest bytes: the real buffer does. Their copies were recorded already
 // (the write came after a barrier, or ub_written brought them forward), so they only stop serving bindings.
 static void ov_retire(uint64_t lo, uint64_t hi) {
@@ -5397,7 +5478,7 @@ static void ov_retire(uint64_t lo, uint64_t hi) {
 
 // A GPU write of another kind into [addr, addr+n) in this submission (vk_exec_xfer.c note_gpu_write, storage bindings).
 void vk_exec_ub_foreign(VkExec *ex, uint64_t addr, uint64_t n) {
-    if (OV.mode <= 0 || !n || ex->chunked) return;
+    if (!n || !vk_exec_ub_tracks_foreign_writes(ex, 0)) return;
     ov_sub(ex);
     if (OV.nf == OV_FOREIGN) OV.f_over = 1;
     else OV.f[OV.nf].lo = addr, OV.f[OV.nf].hi = addr + n, OV.nf++;
@@ -5618,6 +5699,23 @@ static int ub_bind(VkExec *ex, uint64_t addr, uint64_t n, uint64_t align, VkDesc
     else D->RS.volatile_ = 1;   // a rebuild makes another copy, which may differ
     *out = (VkDescriptorBufferInfo){b, o, n};
     return 1;
+}
+
+// RT07 admits the light before pipeline selection. Decline blocks that the regular binder can replace with an overlay.
+const uint8_t *vk_exec_snapshot_binding(const VkExec *ex, const p_bind_buf *binding, uint64_t bytes) {
+    uint64_t address = binding->addr;
+    VkDescriptorBufferInfo info;
+    if (binding->size != bytes || vk_mem_gpu_write_pending(address, bytes) ||
+        !vk_usnap_find(address, bytes, UINT32_MAX, LIM.ubo_align, &info))
+        return NULL;
+    if (OV.mode > 0 && OV.fence == ex->fence && address < OV.hi && address + bytes > OV.lo)
+        for (uint32_t i = 0; i < OV.n; i++)
+            if (address < OV.o[i].hi && address + bytes > OV.o[i].lo) return NULL;
+    return vk_usnap_bytes(address, bytes);
+}
+
+const uint8_t *vk_exec_snapshot_uniform(VkExec *ex, int stage, int slot, uint64_t bytes) {
+    return vk_exec_snapshot_binding(ex, &ex->ubo[nvn_stage_of(stage)][slot - 3], bytes);
 }
 
 // Before a binding the shader writes: overlaid updates whose copies are still pending go to the buffer first, behind a

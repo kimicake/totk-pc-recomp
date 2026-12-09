@@ -35,6 +35,7 @@
 #include "nvn_api.h"
 #include "vk.h"
 #include "vk_exec.h"
+#include "vk_rt07_depth.h"
 #include "platform/platform.h"
 
 #define MAX_PASSES 400
@@ -51,8 +52,8 @@ static int rt03_capture, rt03_shadows;
 int vk_rt03_ready, vk_rt03_timing, vk_rt03_warm;
 int vk_rt04_capture, vk_rt04_tracking;
 int vk_rt05_shadows, vk_rt05_debug;
-int vk_rt06_ambient;
-static int rt05_burst;
+int vk_rt06_ambient, vk_rt07_local;
+static int rt05_burst, rt07_resources_ready;
 #define RT05_FRAMES 16
 unsigned vk_rt04_probe_indices;
 static int64_t rt04_times[8];
@@ -500,7 +501,7 @@ void vk_dump_geometry_prepare(void) {
         rt_log("rt02 capture: replay settings changed before the capture frame");
         return;
     }
-    geometry_started = (rt05_burst || vk_scene_capture_allocate(rt03_shadows)) ? 1 : -1;
+    geometry_started = (rt05_burst || vk_rt07_local || vk_scene_capture_allocate(rt03_shadows)) ? 1 : -1;
     if (geometry_started == 1 && rt03_capture && !vk_rt03_timing && !vk_sun_shadow_mode_prepare()) {
         rt_log("rt03: could not reserve the lighting mode capture");
         rt03_capture = rt03_shadows = 0;
@@ -513,8 +514,8 @@ void vk_dump_geometry_prepare(void) {
     if (geometry_started < 0) rt_log("rt02 capture: buffer allocation failed");
 }
 
-int vk_dump_rt05_pending(void) {
-    return rt05_burst && vk_rt03_timing;
+int vk_dump_verified_inputs_pending(void) {
+    return (rt05_burst || vk_rt07_local) && vk_rt03_timing;
 }
 
 int vk_dump_geometry_active(void) {
@@ -758,7 +759,8 @@ const GfxShader *vk_rt05_coverage_shader(const GfxShader *fs, int *kind) {
     uint32_t *module = malloc(capacity * sizeof *module);
     if (!module) return NULL;
     size_t size = rt05_coverage_spirv(source, (size_t)words, module, capacity, (unsigned)*kind);
-    if (size && size != SIZE_MAX) *variant = gfx_shader_coverage_variant(fs, module, size, VK_RT05_COVERAGE_BINDING);
+    if (size && size != SIZE_MAX)
+        *variant = gfx_shader_storage_variant(fs, module, size, VK_RT05_COVERAGE_BINDING, GFX_SSBO_RT05_COVERAGE, 1);
     free(module);
     return *variant;
 }
@@ -782,7 +784,8 @@ const GfxShader *vk_rt05_class_shader(const GfxShader *fs, int kind) {
         if (!module) return NULL;
         size_t size = rt05_coverage_spirv(source, (size_t)words, module, capacity, (unsigned)kind);
         int full = size == SIZE_MAX;
-        const GfxShader *variant = size && !full ? gfx_shader_coverage_variant(fs, module, size, VK_RT05_COVERAGE_BINDING) : NULL;
+        const GfxShader *variant = size && !full ?
+            gfx_shader_storage_variant(fs, module, size, VK_RT05_COVERAGE_BINDING, GFX_SSBO_RT05_COVERAGE, 1) : NULL;
         free(module);
         cache[count++] = (typeof(cache[0])){fs, variant, kind, full};
     }
@@ -1063,6 +1066,1167 @@ static int rt05_sunlight_target(const VkExecTarget *target) {
            target->layers == 1 && target->view_type == VK_IMAGE_VIEW_TYPE_2D && target->samples == 1;
 }
 
+enum {
+    RT07_LIGHT_LIMIT = 2, RT07_LIGHT_BINDING = 14,
+    RT07_POINT_RAY_LIMIT = 800 * 448 * 4, RT07_RAY_LIMIT = RT07_LIGHT_LIMIT * RT07_POINT_RAY_LIMIT,
+    RT07_PROXY_INDICES = 864, RT07_PROXY_VERTICES = 514,
+};
+
+typedef struct {
+    float world[3], profile[3], priority;
+} Rt07Point;
+
+typedef struct {
+    Rt07Point points[RT07_LIGHT_LIMIT];
+    unsigned count;
+} Rt07PointList;
+
+typedef struct {
+    Rt07Point position, expected;
+    int pending;
+} Rt07Track;
+
+typedef struct {
+    Rt07Point sole, corroborated;
+    uint64_t sole_draw, corroborated_draw;
+    unsigned count, corroborations, depth_writes;
+    int distinct_positions, depth_conflict;
+} Rt07Choice;
+
+static struct {
+    VkImage depth, resolved_depth, tile_depth;
+    VkDescriptorBufferInfo tiles;
+    uint64_t tile_fence, linear_address, linear_serial, resolved_address;
+    int copy_pending, depth_copied, no_color_depth_draws;
+    Rt07Point current;
+    Rt07Track tracks[RT07_LIGHT_LIMIT];
+    Rt07PointList matches[RT07_LIGHT_LIMIT], fresh;
+    Rt07Choice choices[RT07_LIGHT_LIMIT];
+    p_set_rt plan_targets;
+    p_prog_stage plan_stages[3];
+    const prog_t *plan_program;
+    const GfxShader *plan_read_only_fs;
+    uint64_t plan_serial;
+    int plan_stage_mask, program_known, plan_started, plan_ready;
+    unsigned count, seen, exact;
+    unsigned observed, admitted, applied, rays, current_slot, current_rays;
+} rt07_points;
+
+static float rt07_point_distance_squared(const Rt07Point *a, const Rt07Point *b) {
+    float x = a->world[0] - b->world[0];
+    float y = a->world[1] - b->world[1];
+    float z = a->world[2] - b->world[2];
+    return x*x + y*y + z*z;
+}
+
+static int rt07_same_position(const Rt07Point *a, const Rt07Point *b) {
+    return a->world[0] == b->world[0] && a->world[1] == b->world[1] && a->world[2] == b->world[2];
+}
+
+static int rt07_same_profile(const Rt07Point *a, const Rt07Point *b) {
+    return !memcmp(a->profile, b->profile, sizeof a->profile);
+}
+
+static int rt07_point_precedes(const Rt07Point *a, const Rt07Point *b) {
+    if (a->priority != b->priority) return a->priority < b->priority;
+    for (unsigned i = 0; i < 3; i++)
+        if (a->world[i] != b->world[i]) return a->world[i] < b->world[i];
+    for (unsigned i = 0; i < 3; i++)
+        if (a->profile[i] != b->profile[i]) return a->profile[i] < b->profile[i];
+    return 0;
+}
+
+static void rt07_offer_point(Rt07PointList *list, Rt07Point point) {
+    for (unsigned i = 0; i < list->count; i++) {
+        if (!rt07_same_position(&point, &list->points[i])) continue;
+        if (!rt07_point_precedes(&point, &list->points[i])) return;
+        for (unsigned j = i + 1; j < list->count; j++) list->points[j - 1] = list->points[j];
+        list->count--;
+        break;
+    }
+    unsigned i = 0;
+    while (i < list->count && !rt07_point_precedes(&point, &list->points[i])) i++;
+    if (i == RT07_LIGHT_LIMIT) return;
+    if (list->count < RT07_LIGHT_LIMIT) list->count++;
+    for (unsigned j = list->count - 1; j > i; j--) list->points[j] = list->points[j - 1];
+    list->points[i] = point;
+}
+
+static float rt07_track_cost(const Rt07Track *track, const Rt07Point *point) {
+    if (rt07_same_position(&track->position, point)) return -4;
+    float distance = rt07_point_distance_squared(&track->position, point);
+    if (!(distance < .25f)) return 1;
+    float motion = rt07_point_distance_squared(&track->position, &track->expected);
+    if (motion > 0 && rt07_point_distance_squared(&track->expected, point) <= fminf(1e-6f, motion * .25f))
+        return -.5f;
+    return distance;
+}
+
+static int rt07_point_packet(const p_draw_idx *packet) {
+    return packet && packet->count == RT07_PROXY_INDICES && packet->instances == 1 &&
+           packet->prim == NVN_DRAW_PRIMITIVE_TRIANGLES && packet->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT &&
+           !packet->base_vertex && !packet->base_instance;
+}
+
+static int rt07_point_viewport(VkViewport view) {
+    return !view.x && view.y == 448 && view.width == 800 && view.height == -448 &&
+           view.minDepth == 0 && view.maxDepth == 1;
+}
+
+static int rt07_warm_light(const float light[8][4]) {
+    // The warm point-volume family uses the measured native depth offset and fade width.
+    return light[0][0] > 0 && light[0][0] <= 9 && light[0][1] > 0 && light[0][3] == 1 &&
+           light[3][0] > 0 && light[3][0] < 2000000 && fabsf(light[3][1] / light[3][0] - .8f) < 1e-4f &&
+           fabsf(light[3][2] / light[3][0] - .4f) < 1e-4f && light[5][3] == 4 && light[6][3] == 2;
+}
+
+static int rt07_point_state(const VkPipeState *state) {
+    if (state->poly.cull != NVN_FACE_FRONT || state->poly.mode != NVN_POLYGON_MODE_FILL ||
+        state->raster_discard || state->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS ||
+        !state->ds.dt || state->ds.dw || state->ds.df != NVN_DEPTH_FUNC_GREATER || state->ds.st ||
+        state->color.logic_op != NVN_LOGIC_OP_COPY)
+        return 0;
+    for (unsigned i = 0; i < 2; i++) {
+        const blend_st *blend = &state->blend[i];
+        if (!(state->color.blend_en & (1u << i)) || (vk_pipeline_target_wmask(state, i) & 7) != 7 ||
+            blend->eq_rgb != NVN_BLEND_EQUATION_ADD || blend->src_rgb != NVN_BLEND_FUNC_ONE ||
+            blend->dst_rgb != NVN_BLEND_FUNC_ONE)
+            return 0;
+    }
+    return 1;
+}
+
+static int rt07_point_position(const uint8_t *camera_bytes, const float light[8][4], Rt07Point *point) {
+    float camera[16][4];
+    memcpy(camera, camera_bytes, sizeof camera);
+    if (camera[15][0] != 800 || camera[15][1] != 448) return 0;
+    const float *projection = rt03_frame.c4 + 7 * 4;
+    const float *range = rt03_frame.c4 + 14 * 4;
+    if (!(camera[12][0] == range[0] && camera[12][1] == range[1] - range[0] &&
+          fabsf(camera[13][0] * projection[0] - 1) < 1e-5f &&
+          fabsf(camera[13][1] * projection[5] + 1) < 1e-5f && !camera[13][2] && !camera[13][3]))
+        return 0;
+    for (unsigned i = 0; i < 3; i++) {
+        const float *row = camera[7 + i];
+        float eye = row[3], center = row[3];
+        for (unsigned j = 0; j < 3; j++) {
+            if (!(fabsf(row[j] - rt03_frame.c4[j * 4 + i]) < 1e-5f)) return 0;
+            eye += row[j] * rt03_frame.c4[j * 4 + 3];
+            center += row[j] * light[5][j];
+        }
+        if (!(fabsf(eye) < .02f && fabsf(center - light[4][i]) < .02f)) return 0;
+    }
+    float depth = -light[5][2], x = light[5][0], y = light[5][1];
+    if (!(depth > 0 && depth < 64 && fabsf(x) < depth + light[0][0] && fabsf(y) < depth + light[0][0])) return 0;
+    memcpy(point->world, light[4], sizeof point->world);
+    point->profile[0] = light[0][0];
+    point->profile[1] = light[0][1];
+    point->profile[2] = light[3][0];
+    point->priority = (x*x + y*y) / (depth*depth) + depth * .02f - light[0][0] * .04f;
+    return 1;
+}
+
+static void rt07_plan_candidate(Rt07Choice choices[RT07_LIGHT_LIMIT], const Rt07Point *point,
+                                uint64_t draw_number, unsigned depth_writes) {
+    for (unsigned i = 0; i < rt07_points.count; i++) {
+        const Rt07Track *track = &rt07_points.tracks[i];
+        if (rt07_track_cost(track, point) >= 0) continue;
+        Rt07Choice *choice = &choices[i];
+        if (!choice->count) {
+            choice->depth_writes = depth_writes;
+        } else {
+            if (!rt07_same_position(&choice->sole, point)) choice->distinct_positions = 1;
+            if (choice->depth_writes != depth_writes) choice->depth_conflict = 1;
+        }
+        choice->sole = *point;
+        choice->sole_draw = draw_number;
+        choice->count++;
+        if (rt07_same_profile(&track->position, point)) {
+            choice->corroborated = *point;
+            choice->corroborated_draw = draw_number;
+            choice->corroborations++;
+        }
+    }
+}
+
+typedef struct {
+    VkMemSpan span;
+    uint64_t address, size;
+    int foreign;
+} Rt07Write;
+
+static int rt07_plan_write_span(Rt07Write *writes, unsigned *count, uint64_t address, uint64_t size, VkMemSpan span,
+                                int foreign) {
+    if (*count == 16) return 0;
+    writes[(*count)++] = (Rt07Write){.span = span, .address = address, .size = size, .foreign = foreign};
+    return 1;
+}
+
+static int rt07_plan_write(Rt07Write *writes, unsigned *count, uint64_t address, uint64_t size) {
+    if (!size) return 1;
+    VkMemSpan span;
+    return vk_mem_resolve(address, size, &span) && span.avail >= size &&
+           rt07_plan_write_span(writes, count, address, size, span, 0);
+}
+
+static int rt07_disjoint(uint64_t a, uint64_t a_size, uint64_t b, uint64_t b_size) {
+    return a <= b ? b - a >= a_size : a - b >= b_size;
+}
+
+static int rt07_plan_uniform_overlay_blocked(const VkExec *ex, const p_update_ub *update,
+                                               const Rt07Write *writes, unsigned count) {
+    if (vk_exec_ub_overlay_blocked(ex, update->dst, update->size)) return 1;
+    for (unsigned i = 0; i < count; i++) {
+        const Rt07Write *write = &writes[i];
+        if (write->foreign && !rt07_disjoint(update->dst, update->size, write->address, write->size)) return 1;
+    }
+    return 0;
+}
+
+static int rt07_plan_unchanged(const Rt07Write *writes, unsigned count, uint64_t address, uint64_t size) {
+    if (!count) return 1;
+    VkMemSpan source;
+    if (!vk_mem_resolve(address, size, &source) || source.avail < size) return 0;
+    for (unsigned i = 0; i < count; i++) {
+        const Rt07Write *write = &writes[i];
+        if (source.buffer == write->span.buffer) {
+            if (!rt07_disjoint(source.offset, size, write->span.offset, write->size)) return 0;
+        } else if (source.alloc && source.alloc == write->span.alloc) {
+            if (!rt07_disjoint(source.alloc_offset, size, write->span.alloc_offset, write->size)) return 0;
+        } else if (!source.alloc && !write->span.alloc) {
+            if (!rt07_disjoint(address, size, write->address, write->size)) return 0;
+        }
+    }
+    return 1;
+}
+
+static const uint8_t *rt07_plan_read(const VkExec *ex, const p_bind_buf *binding, uint64_t size,
+                                    const Rt07Write *writes, unsigned count) {
+    if (!rt07_plan_unchanged(writes, count, binding->addr, size)) return NULL;
+    return vk_exec_snapshot_binding(ex, binding, size);
+}
+
+static const NVNbufferRange *rt07_proxy_range(const VkExec *ex, const VkPipeState *pipe) {
+    va_st attr;
+    memcpy(&attr, pipe->vattr, sizeof attr);
+    if (attr.stream >= 16 || attr.fmt != NVN_FORMAT_RGBA16F || attr.offset ||
+        pipe->vstream[attr.stream].stride != 16 || pipe->vstream[attr.stream].divisor)
+        return NULL;
+    const NVNbufferRange *range = &ex->vbuf[attr.stream];
+    return range->size == RT07_PROXY_VERTICES * 16 ? range : NULL;
+}
+
+static unsigned rt07_proxy_rays(VkExec *ex, const VkPipeState *state, const p_draw_idx *packet);
+
+static int rt07_plan_receiver(const VkExec *state) {
+    uint64_t handle = state->tex[NVN_SHADER_STAGE_FRAGMENT][0];
+    if (!handle || !rt07_points.depth) return 0;
+    int slot = NVN_HANDLE_TEX(handle);
+    int has_view;
+    vk_texture_lock();
+    const VkTexImage *image = vk_texture_cached_slot_locked(slot, &has_view);
+    int result = image ? !has_view && !image->gone && image->image == rt07_points.depth :
+                         vk_texture_slot_token(slot) ? -1 : 0;
+    vk_texture_unlock();
+    return result;
+}
+
+static int rt07_planned_draw(VkExec *state, const p_draw_idx *packet, const Rt07Point *point,
+                              const Rt07Write *writes, unsigned count) {
+    int competes = 0;
+    for (unsigned i = 0; i < rt07_points.count; i++)
+        competes |= rt07_track_cost(&rt07_points.tracks[i], point) < 0;
+    if (!competes) return 0;
+    int receiver = rt07_plan_receiver(state);
+    if (receiver <= 0) return receiver;
+    const NVNbufferRange *vertices = rt07_proxy_range(state, &state->pipe);
+    if (!vertices) return 0;
+    if (!rt07_plan_unchanged(writes, count, vertices->address, vertices->size) ||
+        !rt07_plan_unchanged(writes, count, packet->ibuf, RT07_PROXY_INDICES * sizeof(uint16_t)))
+        return -1;
+    unsigned rays = rt07_proxy_rays(state, &state->pipe, packet);
+    return rays && rays <= RT07_POINT_RAY_LIMIT;
+}
+
+static int rt07_plan_attachment(const tex_t *tex, const view_t *view, int has_view, int format, unsigned layer) {
+    if (!tex || !tex->mem || tex->d.format != format || tex->d.samples > 1 ||
+        tex->d.width != 800 || tex->d.height != 448 ||
+        (tex->d.target != NVN_TEXTURE_TARGET_2D && tex->d.target != NVN_TEXTURE_TARGET_2D_ARRAY))
+        return 0;
+    unsigned layers = tex->d.target == NVN_TEXTURE_TARGET_2D ? 1 : tex->d.depth;
+    if (has_view) {
+        if ((view->set_format && view->format != format) || (view->set_levels && view->base_level)) return 0;
+        if (view->set_layers)
+            return view->min_layer == layer && layer < layers && (view->nlayers == 1 || layer + 1 == layers);
+    }
+    return !layer && layers == 1;
+}
+
+static int rt07_depth_texture(const tex_t *tex, const tex_t *depth) {
+    return tex && tex->serial == depth->serial && tex->mem == depth->mem;
+}
+
+static int rt07_linear_texture(const tex_t *tex) {
+    return tex && rt07_points.linear_address && tex->d.format == NVN_FORMAT_R32F &&
+           (uint64_t)(uintptr_t)tex->mem == rt07_points.linear_address;
+}
+
+static int rt07_empty_scissor(const VkExec *state) {
+    const p_scissor *s = &state->scissor;
+    return state->has_scissor && (s->w <= 0 || s->h <= 0 ||
+           (int64_t)s->x + s->w <= 0 || (int64_t)s->y + s->h <= 0);
+}
+
+static int rt07_base_subresource(const view_t *view, int has_view) {
+    return !has_view || ((!view->set_levels || !view->base_level) && (!view->set_layers || !view->min_layer));
+}
+
+// All augmented draws use one verified native program, render-target set and submission fence.
+// Plan before recording any of its augmented points, so an uncertain read affects both draw orders.
+static int rt07_stage_bound(const prog_t *program, const p_prog_stage *stage) {
+    return program && (!vk_drawcut || stage->ctl);
+}
+
+static int rt07_peek_unbound_2d(const tex_t *tex, VkTexImage *image) {
+    return vk_texture_peek(tex, image) && image->image && image->type == VK_IMAGE_TYPE_2D &&
+           !image->block_views && !image->bound && !image->mirrored;
+}
+
+static int rt07_receiver_subresource(VkImage image, uint32_t level, uint32_t layer) {
+    return image && !level && !layer && (image == rt07_points.depth || image == rt07_points.resolved_depth);
+}
+
+static int rt07_fragments_can_pass(const VkPipeState *state, int prim, int has_depth) {
+    if (state->raster_discard || (has_depth && state->ds.dt && state->ds.df == NVN_DEPTH_FUNC_NEVER))
+        return 0;
+    int triangle = (prim >= NVN_DRAW_PRIMITIVE_TRIANGLES && prim <= NVN_DRAW_PRIMITIVE_POLYGON) ||
+                   prim == NVN_DRAW_PRIMITIVE_TRIANGLES_ADJACENCY || prim == NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP_ADJACENCY;
+    return !triangle || state->poly.cull != NVN_FACE_FRONT_AND_BACK;
+}
+
+static int rt07_color_target_can_write(const VkExecTarget *color, const VkPipeState *state, unsigned slot) {
+    if (!color->image) return 0;
+    uint32_t mask = vk_pipeline_target_wmask(state, slot);
+    if (color->format == VK_FORMAT_R32_SFLOAT) mask &= VK_COLOR_COMPONENT_R_BIT;
+    if (color->format == VK_FORMAT_R16G16_SFLOAT) mask &= VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT;
+    return mask != 0;
+}
+
+static int rt07_draw_can_write_color_or_depth(const VkPipeState *state, int prim, int has_depth,
+                                               int writes_depth_target, const VkExecTarget *colors, unsigned count) {
+    if (!rt07_fragments_can_pass(state, prim, has_depth)) return 0;
+    if (writes_depth_target && state->ds.dt && state->ds.dw) return 1;
+    for (unsigned i = 0; i < count; i++)
+        if (rt07_color_target_can_write(&colors[i], state, i)) return 1;
+    return 0;
+}
+
+static int rt07_pass_preserves_inputs(const p_set_rt *targets) {
+    // A pass begin can flush contact shadows from earlier targets.
+    if (targets->depth || vk_contact_strength()) return 0;
+    if (!targets->n) return 1;
+    const tex_t *color = targets->color[0];
+    VkTexImage image;
+    return targets->n == 1 && color && !targets->has_cview[0] && color->d.format == NVN_FORMAT_RGBA8 &&
+           rt07_peek_unbound_2d(color, &image) && !rt07_receiver_subresource(image.image, 0, 0);
+}
+
+typedef struct {
+    VkExecTarget color[8], depth;
+    uint32_t width, height, scale;
+} Rt07PlanPass;
+
+static int rt07_plan_cached_pass(const p_set_rt *targets, Rt07PlanPass *pass) {
+    if (targets->n < 0 || targets->n > 8) return 0;
+    *pass = (Rt07PlanPass){.width = UINT32_MAX, .height = UINT32_MAX, .scale = 1};
+    for (int i = 0; i < targets->n; i++) {
+        VkExecTarget *color = &pass->color[i];
+        if (!vk_exec_peek_render_target(targets->color[i], &targets->cview[i], targets->has_cview[i], 0, color))
+            return 0;
+        if (color->image) vk_exec_target_extent(color, &pass->width, &pass->height, &pass->scale);
+    }
+    if (!vk_exec_peek_render_target(targets->depth, &targets->dview, targets->has_dview, 1, &pass->depth))
+        return 0;
+    if (pass->depth.image) vk_exec_target_extent(&pass->depth, &pass->width, &pass->height, &pass->scale);
+    return 1;
+}
+
+static int rt07_target_tracks_receiver(const VkExecTarget *target) {
+    return target && rt07_receiver_subresource(target->image, target->level, target->base_layer);
+}
+
+typedef struct {
+    // A zero extent is a closed pass. An empty list leaves the open extent unknown.
+    VkExtent2D extent[4];
+    unsigned count;
+} Rt07NoAttPasses;
+
+static int rt07_record_noatt_extent(Rt07NoAttPasses *passes, VkExtent2D extent) {
+    for (unsigned i = 0; i < passes->count; i++) {
+        if (passes->extent[i].width == extent.width && passes->extent[i].height == extent.height) return 1;
+    }
+    if (passes->count == sizeof passes->extent / sizeof *passes->extent) return 0;
+    passes->extent[passes->count++] = extent;
+    return 1;
+}
+
+static int rt07_plan_extent_scissor_empty(const VkExec *plan, VkExtent2D extent, int scale) {
+    if (!plan->has_scissor) return 0;
+    VkRect2D scissor = vk_exec_scissor_for_extent(&plan->scissor, extent.width, extent.height, scale);
+    return !scissor.extent.width || !scissor.extent.height;
+}
+
+static int rt07_plan_scissor_empty(const VkExec *plan, const p_set_rt *targets, int same_targets, int visible,
+                                   Rt07NoAttPasses *noatt, int draw) {
+    Rt07NoAttPasses previous = plan->in_pass ? *noatt : (Rt07NoAttPasses){.count = 1};
+    if (draw) noatt->count = 0;
+    if (same_targets) return !visible;
+    int empty = rt07_empty_scissor(plan);
+    Rt07PlanPass pass;
+    if (vk_contact_strength() || !rt07_plan_cached_pass(targets, &pass)) return empty;
+    if (pass.width != UINT32_MAX)
+        return empty || rt07_plan_extent_scissor_empty(plan, (VkExtent2D){pass.width, pass.height}, pass.scale);
+    if (!previous.count) return empty;
+
+    VkExtent2D requested;
+    vk_exec_noatt_dims(plan, &requested.width, &requested.height);
+    Rt07NoAttPasses next = {0};
+    int all_clipped = 1;
+    for (unsigned i = 0; i < previous.count; i++) {
+        VkExtent2D extent = previous.extent[i];
+        if (!extent.width || vk_exec_noatt_extent_grows(requested.width, requested.height, extent.width, extent.height))
+            extent = requested;
+        if (draw && !rt07_record_noatt_extent(&next, extent)) return empty;
+        all_clipped &= rt07_plan_extent_scissor_empty(plan, extent, pass.scale);
+    }
+    if (draw) *noatt = next;
+    return empty || all_clipped;
+}
+
+static int rt07_plan_draw_preserves_inputs(const VkExec *plan, const p_set_rt *targets, int prim) {
+    Rt07PlanPass pass;
+    if (!rt07_points.plan_read_only_fs || vk_contact_strength() || !rt07_plan_cached_pass(targets, &pass))
+        return 0;
+    VkPipeState state = plan->pipe;
+    state.fs = rt07_points.plan_read_only_fs;
+    for (unsigned i = 0; i < 8; i++) {
+        state.color_fmt[i] = pass.color[i].image ? pass.color[i].nvn_format : 0;
+        if (!rt07_target_tracks_receiver(&pass.color[i])) pass.color[i].image = VK_NULL_HANDLE;
+    }
+    int has_depth = pass.depth.image && (pass.depth.aspect & VK_IMAGE_ASPECT_DEPTH_BIT);
+    return !rt07_draw_can_write_color_or_depth(&state, prim, has_depth,
+                                               has_depth && rt07_target_tracks_receiver(&pass.depth), pass.color, targets->n);
+}
+
+static int rt07_plan_clear_preserves_inputs(const p_set_rt *targets, int index, const p_clear_ds *clear_ds,
+                                            int *may_open) {
+    Rt07PlanPass pass;
+    *may_open = vk_exec_target_has_storage(clear_ds ? targets->depth : targets->color[index]);
+    if (!rt07_plan_cached_pass(targets, &pass)) return 0;
+    const VkExecTarget *target = clear_ds ? &pass.depth : vk_exec_clear_color_target(pass.color, targets->n, index);
+    if (!target || !target->image || (clear_ds && !vk_exec_clear_ds_aspects(clear_ds, target->aspect))) {
+        *may_open = 0;
+        return 1;
+    }
+    return !vk_contact_strength() && !rt07_target_tracks_receiver(target);
+}
+
+// Use the same image identity and subresource as native proof retirement.
+static int rt07_plan_image_write(const tex_t *tex, const view_t *view, int has_view, const NVNcopyRegion *region) {
+    VkTexImage image;
+    if (vk_contact_strength() || !rt07_peek_unbound_2d(tex, &image)) return -1;
+    uint32_t level = has_view && view->set_levels ? view->base_level : 0;
+    uint32_t layer = has_view && view->set_layers ? view->min_layer : 0;
+    return rt07_receiver_subresource(image.image, level, layer + (uint32_t)region->zoffset);
+}
+
+static int rt07_plan_points(const VkExec *ex) {
+    if (!ex->rt07_op) return 0;
+    // Uniform snapshots contain imported host pools. Bound attachments use device allocations.
+    const op_hdr *returns[VK_EXEC_CALL_DEPTH];
+    unsigned depth = ex->rt07_call_depth;
+    memcpy(returns, ex->rt07_returns, depth * sizeof *returns);
+    const uint64_t *handles = ex->rt07_handles;
+    unsigned remaining = ex->rt07_handle_count;
+    const op_hdr *op = ex->rt07_op;
+    const p_set_rt *targets = &ex->rt;
+    uint64_t draw_number = ex->fr.draws_seen;
+    VkExec state = {.pipe = ex->pipe, .fence = ex->fence, .has_vp = ex->has_vp, .in_pass = ex->in_pass,
+                    .pass_w = 800, .pass_h = 448, .has_scissor = ex->has_scissor, .scissor = ex->scissor,
+                    .copy_stride = ex->copy_stride};
+    state.tex[NVN_SHADER_STAGE_FRAGMENT][0] = ex->tex[NVN_SHADER_STAGE_FRAGMENT][0];
+    memcpy(state.vbuf, ex->vbuf, sizeof state.vbuf);
+    memcpy(state.vp[0], ex->vp[0], sizeof state.vp[0]);
+    memcpy(state.depth_range, ex->depth_range, sizeof state.depth_range);
+    p_bind_buf *vs = state.ubo[NVN_SHADER_STAGE_VERTEX], *fs = state.ubo[NVN_SHADER_STAGE_FRAGMENT];
+    memcpy(vs, ex->ubo[NVN_SHADER_STAGE_VERTEX], 2 * sizeof *vs);
+    memcpy(fs, ex->ubo[NVN_SHADER_STAGE_FRAGMENT], 2 * sizeof *fs);
+    // Replay has already evaluated any predicate before the current packet.
+    int rendering = !ex->render_disabled, conditional = 0;
+    VkRect2D scissor = vk_exec_scissor(&state);
+    int visible = scissor.extent.width && scissor.extent.height;
+    int same_program = 1, same_targets = 1, same_depth = 1, may_write = 0;
+    Rt07NoAttPasses noatt = {0}, skipped = {0};
+    int vertex_bound = rt07_stage_bound(ex->prog, &ex->prog_st[0]);
+    int compute_bound = rt07_stage_bound(ex->prog, &ex->prog_st[2]);
+    unsigned write_count = 0, depth_writes = 0;
+    int uniform_update_seen = 0;
+    Rt07Write writes[16];
+    for (unsigned steps = 0; steps < 32768; steps++) {
+        if (!op || op->size < sizeof *op || (op->size & 7) || op->op >= OP_COUNT_) return 0;
+        const void *payload = nvn_op_payload(op);
+        switch (op->op) {
+        case OP_END:
+            if (depth) op = returns[--depth];
+            else if (remaining) op = nvn_op_first(*handles++), remaining--;
+            else return 1;
+            continue;
+        case OP_CALL:
+            if (depth == VK_EXEC_CALL_DEPTH) return 0;
+            returns[depth++] = nvn_op_next(op);
+            // fall through
+        case OP_JUMP:
+            op = nvn_op_first(((const p_jump *)payload)->target);
+            continue;
+        case OP_BIND_UBO: {
+            const p_bind_buf *binding = payload;
+            if (binding->index >= 0 && binding->index < 2) {
+                if (binding->stage == NVN_SHADER_STAGE_VERTEX) vs[binding->index] = *binding;
+                if (binding->stage == NVN_SHADER_STAGE_FRAGMENT) fs[binding->index] = *binding;
+            }
+            break;
+        }
+        case OP_BIND_PROGRAM: {
+            const p_bind_program *program = payload;
+            same_program = program->prog == ex->prog && program->serial == ex->prog_serial &&
+                           program->stages == ex->prog_stages &&
+                           !memcmp(program->st, ex->prog_st, sizeof ex->prog_st);
+            vertex_bound = rt07_stage_bound(program->prog, &program->st[0]);
+            compute_bound = rt07_stage_bound(program->prog, &program->st[2]);
+            break;
+        }
+        case OP_SET_RT:
+            // Native set_rt closes the pass only when attachments change.
+            if (memcmp(targets, payload, sizeof *targets)) state.in_pass = 0;
+            targets = payload;
+            same_targets = !memcmp(&ex->rt, targets, sizeof ex->rt);
+            same_depth = rt07_depth_texture(targets->depth, ex->rt.depth);
+            break;
+        case OP_BARRIER:
+            if (!vk_exec_barrier_may_merge(ex, ((const p_barrier *)payload)->bits))
+                state.in_pass = 0;
+            break;
+        case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM: case OP_BIND_VBUF:
+        case OP_BIND_TEX:
+            vk_exec_bind(&state, op->op, payload);
+            break;
+        case OP_VIEWPORTS: {
+            const p_viewports *viewports = payload;
+            state.has_vp = 1;
+            if (!viewports->first && viewports->n > 0) memcpy(state.vp[0], viewports->v[0], sizeof state.vp[0]);
+            break;
+        }
+        case OP_SCISSOR:
+            state.scissor = *(const p_scissor *)payload;
+            state.has_scissor = 1;
+            scissor = vk_exec_scissor(&state);
+            visible = scissor.extent.width && scissor.extent.height;
+            break;
+        case OP_DEPTH_RANGE: {
+            const p_depth_range *range = payload;
+            state.depth_range[0] = range->n;
+            state.depth_range[1] = range->f;
+            break;
+        }
+        case OP_RASTER_DISCARD:
+            state.pipe.raster_discard = ((const p_flag *)payload)->value != 0;
+            break;
+        case OP_RENDER_ENABLE: case OP_RENDER_COND:
+            // Replay evaluates the condition once. Draws advance the enabled path until the next render command.
+            if (conditional && state.in_pass) {
+                if (!skipped.count) noatt.count = 0;
+                for (unsigned i = 0; noatt.count && i < skipped.count; i++) {
+                    if (!rt07_record_noatt_extent(&noatt, skipped.extent[i])) noatt.count = 0;
+                }
+            }
+            conditional = op->op == OP_RENDER_COND;
+            if (conditional) skipped = state.in_pass ? noatt : (Rt07NoAttPasses){.count = 1};
+            else rendering = ((const p_flag *)payload)->value != 0;
+            break;
+        case OP_DRAW_IDX: {
+            const p_draw_idx *draw = payload;
+            if (draw->count <= 0 || draw->itype < NVN_INDEX_TYPE_UNSIGNED_BYTE ||
+                draw->itype > NVN_INDEX_TYPE_UNSIGNED_INT) {
+                draw_number++;
+                break;
+            }
+            VkMemSpan indices;
+            uint32_t index_size = 1u << (unsigned)draw->itype;
+            if (!vk_exec_resolve_draw_indices(draw, (uint64_t)draw->count * index_size, index_size, &indices, 0)) {
+                draw_number++;
+                break;
+            }
+            const float *v = state.vp[0];
+            VkViewport viewport = {0,448,800,-448,state.depth_range[0],state.depth_range[1]};
+            if (state.has_vp) {
+                viewport.x = v[0];
+                viewport.y = v[1] + v[3];
+                viewport.width = v[2];
+                viewport.height = -v[3];
+            }
+            if ((rendering || conditional) && visible && same_program && same_targets && rt07_point_packet(draw) &&
+                rt07_point_state(&state.pipe) && rt07_point_viewport(viewport) &&
+                fs[0].addr == vs[0].addr && fs[1].addr == vs[1].addr) {
+                if (may_write) return 0;
+                float light[8][4];
+                const uint8_t *bytes = rt07_plan_read(ex, &fs[1], sizeof light, writes, write_count);
+                if (!bytes) return 0;
+                memcpy(light, bytes, sizeof light);
+                if (rt07_warm_light(light)) {
+                    const uint8_t *camera = rt07_plan_read(ex, &fs[0], 16 * 16, writes, write_count);
+                    if (!camera) return 0;
+                    Rt07Point point;
+                    if (rt07_point_position(camera, light, &point)) {
+                        int admitted = rt07_planned_draw(&state, draw, &point, writes, write_count);
+                        if (admitted < 0 || (admitted && conditional)) return 0;
+                        if (admitted) rt07_plan_candidate(rt07_points.choices, &point, draw_number, depth_writes);
+                    }
+                }
+            }
+            // fall through
+        }
+        case OP_DRAW: case OP_DRAW_IDX_IND: {
+            draw_number++;
+            if (op->op == OP_DRAW && ((const p_draw *)payload)->count <= 0) break;
+            if (!(rendering || conditional)) break;
+            if (op->op == OP_DRAW_IDX_IND) {
+                VkMemSpan args, indices;
+                if (!vk_exec_resolve_draw_indirect(payload, &args, &indices, 0)) break;
+            }
+            int clipped = rt07_plan_scissor_empty(&state, targets, same_targets, visible, &noatt, 1);
+            // prepare_draw can open a pass before it rejects a scissor or program.
+            state.in_pass = 1;
+            if (clipped || (!vertex_bound && (same_targets || rt07_pass_preserves_inputs(targets)))) break;
+            // Replay can still skip a possible depth writer during pipeline or resource preparation.
+            int prim = op->op == OP_DRAW ? ((const p_draw *)payload)->prim :
+                       op->op == OP_DRAW_IDX ? ((const p_draw_idx *)payload)->prim :
+                                             ((const p_draw_idx_ind *)payload)->prim;
+            if (same_program && !same_targets && rt07_plan_draw_preserves_inputs(&state, targets, prim))
+                break;
+            if (visible && same_depth && state.pipe.ds.dt && state.pipe.ds.dw &&
+                rt07_fragments_can_pass(&state.pipe, prim, 1) &&
+                rt07_base_subresource(&targets->dview, targets->has_dview))
+                depth_writes++;
+            may_write |= !same_program || !same_targets;
+            break;
+        }
+        case OP_UPDATE_UB: {
+            const p_update_ub *update = payload;
+            VkMemSpan span;
+            if (update->size && vk_mem_resolve(update->dst, update->size, &span)) {
+                // The first backed update initializes the native overlay mode.
+                uniform_update_seen = 1;
+                if (rt07_plan_uniform_overlay_blocked(ex, update, writes, write_count)) state.in_pass = 0;
+                may_write |= !rt07_plan_write_span(writes, &write_count, update->dst, update->size, span, 0);
+            }
+            break;
+        }
+        case OP_COPY_B2B: case OP_CLEAR_BUF: {
+            const p_copy_b2b *copy = op->op == OP_COPY_B2B ? payload : NULL;
+            const p_clear_buf *fill = copy ? NULL : payload;
+            uint64_t src = copy ? copy->src : 0;
+            uint64_t dst = copy ? copy->dst : fill->addr;
+            uint64_t left = copy ? copy->size : fill->size;
+            int admitted_prefix = 1;
+            while (left) {
+                VkMemSpan span;
+                int admitted = 1;
+                uint64_t n = copy ? vk_exec_buffer_copy_write(src, dst, left, &span, &admitted)
+                                  : vk_exec_buffer_fill_write(dst, left, &span);
+                if (!n) break;
+                // Native replay stops at the first rejected chunk.
+                admitted_prefix &= admitted;
+                if (admitted_prefix) state.in_pass = 0;
+                int foreign = admitted_prefix && vk_exec_ub_tracks_foreign_writes(ex, uniform_update_seen);
+                if (!rt07_plan_write_span(writes, &write_count, dst, n, span, foreign)) {
+                    may_write = 1;
+                    break;
+                }
+                src += n, dst += n, left -= n;
+            }
+            break;
+        }
+        case OP_COPY_STRIDE:
+            state.copy_stride = ((const p_copy_stride *)payload)->stride;
+            break;
+        case OP_COPY_T2B: {
+            const p_copy_b2t *copy = payload;
+            VkMemSpan span;
+            uint64_t bytes;
+            int admission = vk_exec_peek_buffer_image_copy(&state, copy, &bytes, &span);
+            if (!admission) break;
+            VkTexImage source;
+            if (admission < 0 || !rt07_peek_unbound_2d(copy->tex, &source)) {
+                may_write = 1;
+                break;
+            }
+            state.in_pass = 0;
+            may_write |= !rt07_plan_write_span(writes, &write_count, copy->src, bytes, span,
+                                              vk_exec_ub_tracks_foreign_writes(ex, uniform_update_seen));
+            break;
+        }
+        case OP_COPY_B2T: {
+            if (!vk_exec_image_copy_may_record(&state, op->op, payload)) break;
+            const p_copy_b2t *copy = payload;
+            int effect = rt07_plan_image_write(copy->tex, &copy->view, copy->has_view, &copy->r);
+            if (effect < 0) may_write = 1;
+            else {
+                state.in_pass = 0;
+                depth_writes += effect;
+            }
+            break;
+        }
+        case OP_COPY_T2T: {
+            if (!vk_exec_image_copy_may_record(&state, op->op, payload)) break;
+            const p_copy_t2t *copy = payload;
+            VkTexImage source;
+            int effect = rt07_plan_image_write(copy->dst, &copy->dv, copy->has_dv, &copy->dr);
+            // Acquiring a mirrored or uncached source can also record an upload.
+            if (effect < 0 || !rt07_peek_unbound_2d(copy->src, &source)) may_write = 1;
+            else {
+                state.in_pass = 0;
+                depth_writes += effect;
+            }
+            break;
+        }
+        case OP_CLEAR_TEX: {
+            const p_clear_tex *clear = payload;
+            const tex_t *tex = clear->tex;
+            const NVNcopyRegion *r = &clear->r;
+            if (!tex || (clear->mask & 15) != 15 || r->xoffset || r->yoffset ||
+                (clear->has_view && clear->view.set_format && clear->view.format != tex->d.format) ||
+                !vk_exec_texture_clear_may_record(clear))
+                break;
+            int effect = rt07_plan_image_write(tex, &clear->view, clear->has_view, r);
+            if (effect < 0) {
+                may_write = 1;
+                break;
+            }
+            state.in_pass = 0;
+            if (!effect) break;
+            int is_depth = rt07_depth_texture(tex, ex->rt.depth);
+            int format = is_depth ? NVN_FORMAT_DEPTH32F : NVN_FORMAT_R32F;
+            int certified = is_depth || tex->serial == rt07_points.linear_serial;
+            if (certified && r->depth <= 1 && rt07_plan_attachment(tex, &clear->view, clear->has_view, format, 0))
+                return 1;
+            depth_writes++;
+            break;
+        }
+        case OP_DISPATCH: {
+            const p_dispatch *dispatch = payload;
+            if (compute_bound && dispatch->x > 0 && dispatch->y > 0 && dispatch->z > 0) may_write = 1;
+            break;
+        }
+        case OP_DISPATCH_IND: {
+            const p_dispatch_ind *dispatch = payload;
+            VkMemSpan args;
+            if (compute_bound && vk_exec_resolve_indirect(dispatch->ind, sizeof(VkDispatchIndirectCommand), &args)) may_write = 1;
+            break;
+        }
+        case OP_REPORT_COUNTER: {
+            const p_report_counter *report = payload;
+            if (!nvn_gpu_only(report->addr))
+                may_write |= !rt07_plan_write(writes, &write_count, report->addr, sizeof(NVNcounterData));
+            break;
+        }
+        case OP_SIGNAL_EVENT: {
+            const p_signal_event *event = payload;
+            may_write |= !rt07_plan_write(writes, &write_count, (uintptr_t)event->val, sizeof *event->val);
+            break;
+        }
+        case OP_CLEAR_DS: {
+            const p_clear_ds *clear = payload;
+            const VkImageAspectFlags aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+            if (!(rendering || conditional) || !vk_exec_clear_ds_aspects(clear, aspects)) break;
+            int clipped = rt07_plan_scissor_empty(&state, targets, same_targets, visible, &noatt, 0);
+            int may_open;
+            int preserves = rt07_plan_clear_preserves_inputs(targets, 0, clear, &may_open);
+            if (may_open) {
+                state.in_pass = 1;
+                noatt.count = 0;
+            }
+            if (clipped) break;
+            if (same_depth) {
+                if (!visible || !clear->depth_mask || !rt07_base_subresource(&targets->dview, targets->has_dview)) break;
+                // Other attachments can shrink the native pass, but any nonempty extent includes its origin.
+                if (!conditional && (same_targets || (!scissor.offset.x && !scissor.offset.y &&
+                    rt07_plan_attachment(targets->depth, &targets->dview, targets->has_dview, NVN_FORMAT_DEPTH32F, 0))))
+                    return 1;
+                depth_writes++;
+                break;
+            }
+            if (preserves) break;
+            may_write |= !same_targets;
+            break;
+        }
+        case OP_CLEAR_COLOR: {
+            const p_clear_color *clear = payload;
+            if (!(rendering || conditional) || (clear->mask & 15) != 15 ||
+                clear->index < 0 || clear->index >= 8 || clear->index >= targets->n)
+                break;
+            const tex_t *tex = targets->color[clear->index];
+            int clipped = rt07_plan_scissor_empty(&state, targets, same_targets, visible, &noatt, 0);
+            int may_open;
+            int preserves = rt07_plan_clear_preserves_inputs(targets, clear->index, NULL, &may_open);
+            if (may_open) {
+                state.in_pass = 1;
+                noatt.count = 0;
+            }
+            if (clipped || preserves) break;
+            if (rt07_linear_texture(tex)) {
+                int i = clear->index;
+                if (!rt07_base_subresource(&targets->cview[i], targets->has_cview[i])) break;
+                if (!conditional && visible && !scissor.offset.x && !scissor.offset.y &&
+                    tex->serial == rt07_points.linear_serial &&
+                    rt07_plan_attachment(tex, &targets->cview[i], targets->has_cview[i], NVN_FORMAT_R32F, 0))
+                    return 1;
+                depth_writes++;
+                break;
+            }
+            may_write |= !same_targets;
+            break;
+        }
+        default:
+            break;
+        }
+        // Transfers, barriers and target changes that close the pass do so on both predicate paths.
+        if (conditional && !state.in_pass) skipped = (Rt07NoAttPasses){.count = 1};
+        op = nvn_op_next(op);
+    }
+    return 0;
+}
+
+static int rt07_same_program(const VkExec *ex) {
+    return rt07_points.plan_program == ex->prog && rt07_points.plan_serial == ex->prog_serial &&
+           rt07_points.plan_stage_mask == ex->prog_stages &&
+           !memcmp(rt07_points.plan_stages, ex->prog_st, sizeof ex->prog_st);
+}
+
+void vk_rt07_plan_draw(const VkExec *ex, const p_draw_idx *packet) {
+    if (!rt07_points.count || rt07_points.plan_started || !rt07_points.program_known ||
+        !rt07_point_packet(packet) || !rt07_same_program(ex) || !rt07_points.depth_copied ||
+        rt03_frame.fence != ex->fence || ex->rt.n != 3 ||
+        !rt07_plan_attachment(ex->rt.depth, &ex->rt.dview, ex->rt.has_dview, NVN_FORMAT_DEPTH32F, 0) ||
+        (uint64_t)(uintptr_t)ex->rt.depth->mem != rt07_points.resolved_address ||
+        !rt07_plan_attachment(ex->rt.color[0], &ex->rt.cview[0], ex->rt.has_cview[0], NVN_FORMAT_R11G11B10F, 0) ||
+        !rt07_plan_attachment(ex->rt.color[1], &ex->rt.cview[1], ex->rt.has_cview[1], NVN_FORMAT_R11G11B10F, 1) ||
+        ex->rt.color[0]->mem != ex->rt.color[1]->mem ||
+        !rt07_plan_attachment(ex->rt.color[2], &ex->rt.cview[2], ex->rt.has_cview[2], NVN_FORMAT_RGBA8, 0))
+        return;
+    rt07_points.plan_targets = ex->rt;
+    rt07_points.plan_started = 1;
+    rt07_points.plan_ready = rt07_plan_points(ex);
+}
+
+static const Rt07Point *rt07_planned_point(unsigned slot, uint64_t draw_number) {
+    const Rt07Choice *choice = &rt07_points.choices[slot];
+    // A predicted position and the old position can both be occupied after an arrival or intensity change.
+    if (!rt07_points.plan_ready || choice->distinct_positions || choice->depth_conflict) return NULL;
+    // A match also names the replayed command occurrence, even when a command handle is called twice.
+    if (choice->count == 1) return draw_number == choice->sole_draw ? &choice->sole : NULL;
+    return choice->corroborations == 1 && draw_number == choice->corroborated_draw ? &choice->corroborated : NULL;
+}
+
+int vk_rt07_point_ready(uint64_t draw_number) {
+    Rt07Point point = rt07_points.current;
+    rt07_offer_point(&rt07_points.fresh, point);
+    unsigned slot = RT07_LIGHT_LIMIT;
+    float best = 0;
+    for (unsigned i = 0; i < rt07_points.count; i++) {
+        float cost = rt07_track_cost(&rt07_points.tracks[i], &point);
+        if (cost >= 1) continue;
+        const Rt07Point *wanted = rt07_planned_point(i, draw_number);
+        int planned = wanted && rt07_same_position(wanted, &point) && rt07_same_profile(wanted, &point);
+        point.priority = planned ? cost - 8 : cost;
+        rt07_offer_point(&rt07_points.matches[i], point);
+        if (!planned) continue;
+        if (cost < best) {
+            best = cost;
+            slot = i;
+        } else if (cost == best) {
+            slot = RT07_LIGHT_LIMIT;
+        }
+    }
+    if (slot == RT07_LIGHT_LIMIT || (rt07_points.seen & (1u << slot)) || rt07_points.tracks[slot].pending)
+        return 0;
+    rt07_points.current_slot = slot;
+    return 1;
+}
+
+static void rt07_present_points(void) {
+    rt_log("rt07: frame %u, %u point draws, %u admitted, %u traced, %u native, at most %u of %u queries",
+           rt04_step, rt07_points.observed, rt07_points.admitted, rt07_points.applied,
+           rt07_points.observed - rt07_points.applied, rt07_points.rays, RT07_RAY_LIMIT);
+
+    // Keep exact positions first, then choose distinct observations for the two tracks.
+    const Rt07PointList *a = &rt07_points.matches[0], *b = &rt07_points.matches[1];
+    unsigned chosen[RT07_LIGHT_LIMIT] = {a->count, b->count};
+    float best = 2;
+    for (unsigned i = 0; i <= a->count; i++) {
+        for (unsigned j = 0; j <= b->count; j++) {
+            if (i < a->count && j < b->count && rt07_same_position(&a->points[i], &b->points[j])) continue;
+            float cost = (i < a->count ? a->points[i].priority : 1)
+                       + (j < b->count ? b->points[j].priority : 1);
+            if (cost < best) {
+                best = cost;
+                chosen[0] = i;
+                chosen[1] = j;
+            }
+        }
+    }
+    unsigned n = 0;
+    Rt07Track next[RT07_LIGHT_LIMIT];
+    for (unsigned i = 0; i < rt07_points.count; i++) {
+        const Rt07PointList *matches = &rt07_points.matches[i];
+        if (chosen[i] == matches->count) continue;
+        const Rt07Point point = matches->points[chosen[i]];
+        const Rt07Track *track = &rt07_points.tracks[i];
+        // Proximity alone does not carry over motion when the light profile also changes.
+        int pending = rt07_points.count == RT07_LIGHT_LIMIT && rt07_track_cost(track, &point) > 0 &&
+                      !rt07_same_profile(&track->position, &point);
+        next[n] = (Rt07Track){.position = point, .expected = point, .pending = pending};
+        if (!pending) {
+            for (unsigned j = 0; j < 3; j++)
+                next[n].expected.world[j] += point.world[j] - track->position.world[j];
+        }
+        n++;
+    }
+    for (unsigned i = 0; i < rt07_points.fresh.count && n < RT07_LIGHT_LIMIT; i++) {
+        const Rt07Point point = rt07_points.fresh.points[i];
+        if (!n || !rt07_same_position(&point, &next[0].position)) {
+            // Wait for one more observation before replacing a light in a full selection.
+            next[n++] = (Rt07Track){.position = point, .expected = point,
+                                  .pending = rt07_points.count == RT07_LIGHT_LIMIT};
+        }
+    }
+    memcpy(rt07_points.tracks, next, n * sizeof *next);
+    rt07_points.count = n;
+    if (!n) rt07_points.program_known = 0;
+    rt07_points.depth = rt07_points.resolved_depth = rt07_points.tile_depth = VK_NULL_HANDLE;
+    rt07_points.tiles = (VkDescriptorBufferInfo){0};
+    rt07_points.tile_fence = 0;
+    rt07_points.copy_pending = rt07_points.depth_copied = rt07_points.no_color_depth_draws = 0;
+    rt07_points.matches[0].count = rt07_points.matches[1].count = rt07_points.fresh.count = 0;
+    rt07_points.seen = rt07_points.exact = rt07_points.observed = 0;
+    rt07_points.plan_started = rt07_points.plan_ready = 0;
+    memset(rt07_points.choices, 0, sizeof rt07_points.choices);
+    rt07_points.admitted = rt07_points.applied = rt07_points.rays = 0;
+}
+
+static int rt07_proxy_buffer(void *output, uint64_t address, size_t size, uint64_t signature) {
+    VkMemSpan span;
+    if (!address || !vk_mem_resolve(address, size, &span) || vk_mem_span_inplace(&span) != 1 ||
+        vk_mem_gpu_write_pending(address, size))
+        return 0;
+    memcpy(output, (const void *)(uintptr_t)address, size);
+    const uint8_t *bytes = output;
+    uint64_t hash = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < size; i++) hash = (hash ^ bytes[i]) * 0x100000001b3ull;
+    return hash == signature;
+}
+
+static unsigned rt07_proxy_rays(VkExec *ex, const VkPipeState *state, const p_draw_idx *packet) {
+    const NVNbufferRange *range = rt07_proxy_range(ex, state);
+    if (!range) return 0;
+    uint16_t indices[RT07_PROXY_INDICES];
+    _Float16 vertices[RT07_PROXY_VERTICES * 8];
+    if (!rt07_proxy_buffer(indices, packet->ibuf, sizeof indices, 0xb8da914a8af3e765ull) ||
+        !rt07_proxy_buffer(vertices, range->address, sizeof vertices, 0x8a63139f6f9ddc89ull)) return 0;
+    const uint8_t *bytes = vk_exec_snapshot_uniform(ex, GFX_STAGE_VS, 3, 16 * 16);
+    const uint8_t *params = vk_exec_snapshot_uniform(ex, GFX_STAGE_VS, 4, 8 * 16);
+    if (!bytes || !params) return 0;
+    float projection[4][4], light[5][4], pixel[RT07_PROXY_VERTICES][2];
+    memcpy(projection, bytes, sizeof projection);
+    memcpy(light, params, sizeof light);
+    for (unsigned i = 0; i < RT07_PROXY_VERTICES; i++) {
+        float v[3];
+        for (unsigned j = 0; j < 3; j++)
+            v[j] = fmaf((float)vertices[i * 8 + j] * light[0][0], 2, light[4][j]);
+        const float *r = projection[3];
+        float w = fmaf(v[2], r[2], fmaf(v[1], r[1], v[0] * r[0])) + r[3];
+        if (!(w >= 1)) return 0;
+        for (unsigned j = 0; j < 2; j++) {
+            r = projection[j];
+            float coord = fmaf(v[2], r[2], fmaf(v[1], r[1], v[0] * r[0])) + r[3];
+            pixel[i][j] = (1 + (j ? -coord : coord) / w) * (j ? 224 : 400);
+            if (!isfinite(pixel[i][j])) return 0;
+        }
+    }
+    unsigned rays = 0;
+    for (unsigned i = 0; i < RT07_PROXY_INDICES; i += 3) {
+        unsigned area = 1;
+        for (unsigned j = 0; j < 2; j++) {
+            float x = pixel[indices[i]][j], y = pixel[indices[i+1]][j], z = pixel[indices[i+2]][j];
+            // Charge the clipped bounding rectangle of every triangle, including culled ones and a pixel of padding.
+            float lo = fmaxf(0, floorf(fminf(x, fminf(y, z))) - 1);
+            float hi = fminf(j ? 448 : 800, ceilf(fmaxf(x, fmaxf(y, z))) + 1);
+            area *= (unsigned)fmaxf(0, hi - lo);
+        }
+        rays += area;
+    }
+    return rays;
+}
+
+static int rt07_point_parameters(VkExec *ex, Rt07Point *point) {
+    if (ex->ubo[NVN_SHADER_STAGE_FRAGMENT][0].addr != ex->ubo[NVN_SHADER_STAGE_VERTEX][0].addr ||
+        ex->ubo[NVN_SHADER_STAGE_FRAGMENT][1].addr != ex->ubo[NVN_SHADER_STAGE_VERTEX][1].addr)
+        return 0;
+    const uint8_t *light_bytes = vk_exec_snapshot_uniform(ex, GFX_STAGE_FS, 4, 8 * 16);
+    const uint8_t *camera_bytes = vk_exec_snapshot_uniform(ex, GFX_STAGE_FS, 3, 16 * 16);
+    if (!light_bytes || !camera_bytes) return 0;
+    float light[8][4];
+    memcpy(light, light_bytes, sizeof light);
+    return rt07_warm_light(light) && rt07_point_position(camera_bytes, light, point);
+}
+
+const GfxShader *vk_rt07_point_shader(VkExec *ex, const VkPipeState *state, const p_draw_idx *packet,
+                                     VkViewport viewport) {
+    if (!rt07_point_packet(packet) ||
+        state->samples != 1 || state->prim != NVN_DRAW_PRIMITIVE_TRIANGLES || state->prim_restart ||
+        !rt07_point_state(state) || !rt07_point_viewport(viewport) ||
+        ex->pass_ncolor != 3 || ex->pass_layers != 1 || ex->depth.format != VK_FORMAT_D32_SFLOAT ||
+        !rt05_sunlight_target(&ex->depth) ||
+        ex->color[0].format != VK_FORMAT_B10G11R11_UFLOAT_PACK32 || ex->color[0].image != ex->color[1].image ||
+        ex->color[0].base_layer || ex->color[1].base_layer != 1 || ex->color[0].level || ex->color[1].level ||
+        ex->color[2].format != VK_FORMAT_R8G8B8A8_UNORM ||
+        shader_hash(state->vs) != 0xa2017299d1a04b7dull || shader_hash(state->fs) != 0x7da836ffc48198f6ull)
+        return NULL;
+    if (!vk_rt03_warm) {
+        rt07_points.observed++;
+        if (rt03_frame.fence != ex->fence || ex->depth.image != rt07_points.resolved_depth ||
+            !rt07_points.depth_copied || !vk_rt07_scene_built()) return NULL;
+        Rt07Point point;
+        if (rt07_plan_receiver(ex) != 1 || !rt07_point_parameters(ex, &point)) return NULL;
+        if (!rt07_points.program_known) {
+            memcpy(rt07_points.plan_stages, ex->prog_st, sizeof ex->prog_st);
+            rt07_points.plan_program = ex->prog;
+            rt07_points.plan_read_only_fs = vk_exec_shader_may_write_storage(state->vs) ||
+                                           vk_exec_shader_may_write_storage(state->fs) ? NULL : state->fs;
+            rt07_points.plan_serial = ex->prog_serial;
+            rt07_points.plan_stage_mask = ex->prog_stages;
+            rt07_points.program_known = 1;
+        }
+        if (!rt07_same_program(ex) ||
+            (rt07_points.plan_started && memcmp(&rt07_points.plan_targets, &ex->rt, sizeof ex->rt)))
+            return NULL;
+        rt07_points.admitted++;
+        if (rt07_points.exact == (1u << RT07_LIGHT_LIMIT) - 1) return NULL;
+        unsigned rays = rt07_proxy_rays(ex, state, packet);
+        if (!rays || rays > RT07_POINT_RAY_LIMIT) return NULL;
+        rt07_points.current = point;
+        rt07_points.current_rays = rays;
+    }
+    static const GfxShader *variant;
+    static int tried;
+    if (!tried) {
+        tried = 1;
+        uint64_t words;
+        size_t patched_words;
+        const uint32_t *source = gfx_shader_spirv(state->fs, &words);
+        uint32_t *patched = vk_rt07_light_spirv(source, (size_t)words, RT07_LIGHT_BINDING, &patched_words);
+        if (patched)
+            variant = gfx_shader_storage_variant(state->fs, patched, patched_words,
+                                                 RT07_LIGHT_BINDING, GFX_SSBO_RT07_SCENE, 0);
+        free(patched);
+    }
+    return variant;
+}
+
+void vk_rt07_point_recorded(void) {
+    const float *p = rt07_points.current.world;
+    rt_log("rt07: selected point %.4f %.4f %.4f", (double)p[0], (double)p[1], (double)p[2]);
+    unsigned slot = rt07_points.current_slot;
+    rt07_points.seen |= 1u << slot;
+    if (rt07_same_position(&rt07_points.current, &rt07_points.tracks[slot].position))
+        rt07_points.exact |= 1u << slot;
+    rt07_points.rays += rt07_points.current_rays;
+    rt07_points.applied++;
+}
+
+static int rt07_depth_quad(const VkExec *ex, const VkPipeState *state, VkViewport viewport, const p_draw_idx *packet) {
+    return packet && packet->count == 6 && packet->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE &&
+           packet->instances == 350 && ex->pass_layers == 1 && rt05_sunlight_target(&ex->depth) &&
+           rt05_fullscreen_producer(ex, state, viewport) && state->ds.dt && state->ds.dw &&
+           state->ds.df == NVN_DEPTH_FUNC_ALWAYS && !state->ds.st;
+}
+
+// The half-depth pass binds a subrange of the same per-tile buffer used by the native device-depth resolve.
+static void rt07_depth_draw(VkExec *ex, const VkPipeState *state, VkViewport viewport, const p_draw_idx *packet) {
+    int has_depth = ex->pass_depth != VK_FORMAT_UNDEFINED;
+    if (!rt07_draw_can_write_color_or_depth(state, state->prim, has_depth, has_depth, ex->color, ex->pass_ncolor)) {
+        rt07_points.no_color_depth_draws++;
+        return;
+    }
+    enum { tile_count = 350, tile_bytes = 16, tile_offset = 448 };
+    const uint64_t tile_address = ex->ssbo[NVN_SHADER_STAGE_VERTEX][0].addr;
+    if (ex->pass_ncolor == 8 && ex->pass_w == 800 && ex->pass_h == 448 &&
+        ex->depth.format == VK_FORMAT_D16_UNORM && ex->color[7].format == VK_FORMAT_R32_SFLOAT && shader_hash(state->vs) == 0xe5b7b53fff4c5a9bull &&
+        shader_hash(state->fs) == 0xab5dc86e95207e85ull) {
+        rt07_points.tile_depth = VK_NULL_HANDLE;
+        if (rt07_depth_quad(ex, state, viewport, packet) && rt05_sunlight_target(&ex->color[7]) &&
+            tile_address && !(tile_address & 15)) {
+            rt07_points.tiles = vk_exec_storage_descriptor(ex, GFX_STAGE_VS, 0, tile_count * tile_bytes);
+            rt07_points.tile_depth = ex->color[7].image;
+            rt07_points.tile_fence = ex->fence;
+        }
+    }
+    if (!rt07_points.depth || ex->fence != rt03_frame.fence) return;
+    if (ex->pass_ncolor == 1 && ex->color[0].image == rt07_points.depth && !ex->color[0].level && !ex->color[0].base_layer &&
+        shader_hash(state->vs) == 0x520408517a4cccc6ull && shader_hash(state->fs) == 0x9e3096252731437bull) {
+        rt07_points.resolved_depth = VK_NULL_HANDLE;
+        rt07_points.copy_pending = rt07_points.depth_copied = 0;
+        if (ex->depth.format != VK_FORMAT_D32_SFLOAT || !rt05_sunlight_target(&ex->color[0]) ||
+            !rt07_depth_quad(ex, state, viewport, packet) || rt07_points.tile_fence != ex->fence ||
+            rt07_points.tile_depth != rt07_points.depth || !tile_address || (tile_address & 15))
+            return;
+        const VkDescriptorBufferInfo tiles = vk_exec_storage_descriptor(ex, GFX_STAGE_VS, 0,
+                                                                       tile_offset + tile_count * tile_bytes);
+        if (!tiles.buffer || tiles.buffer != rt07_points.tiles.buffer ||
+            tiles.offset + tile_offset != rt07_points.tiles.offset) return;
+        const uint8_t *vertex = vk_exec_bound_uniform(ex, GFX_STAGE_VS, 3, 148 * 16, 1);
+        const uint8_t *fragment = vk_exec_bound_uniform(ex, GFX_STAGE_FS, 3, 7 * 16, 1);
+        if (!vertex || !fragment) return;
+        uint32_t grid[2];
+        float scale[2], projection[3];
+        memcpy(grid, vertex + 146 * 16 + 8, sizeof grid);
+        memcpy(scale, vertex + 147 * 16, sizeof scale);
+        memcpy(projection, fragment + 6 * 16, sizeof projection);
+        const float *range = rt03_frame.c4 + 14 * 4;
+        if (grid[0] != 25 || grid[1] != 14 || scale[0] != 1 || scale[1] != 1 ||
+            projection[0] != range[0] || projection[1] != range[1] || projection[2] != range[1] - range[0])
+            return;
+        vk_texture_lock();
+        const VkTexImage *image = rt05_bound_texture(ex, GFX_STAGE_FS, 0, 1, NULL);
+        if (image && image->image == rt07_points.depth) {
+            rt07_points.linear_address = image->addr;
+            rt07_points.linear_serial = ex->color[0].tex ? ex->color[0].tex->serial : 0;
+            rt07_points.resolved_depth = ex->depth.image;
+            rt07_points.copy_pending = 1;
+        }
+        vk_texture_unlock();
+        return;
+    }
+    if (ex->depth.image == rt07_points.resolved_depth && !ex->depth.level && !ex->depth.base_layer &&
+        state->ds.dt && state->ds.dw)
+        rt07_points.resolved_depth = VK_NULL_HANDLE;
+    for (unsigned i = 0; i < ex->pass_ncolor; i++)
+        if (ex->color[i].image == rt07_points.depth && !ex->color[i].level && !ex->color[i].base_layer &&
+            rt07_color_target_can_write(&ex->color[i], state, i)) {
+            rt07_points.depth = rt07_points.resolved_depth = VK_NULL_HANDLE;
+            return;
+        }
+}
+
 static int rt05_sunlight_producer(const VkExec *ex, const VkPipeState *state, VkViewport viewport,
                                   const p_draw_idx *packet, uint64_t fragment) {
     uint64_t vertex = fragment == 0xdb4505863f537878ull ? 0x59b16ee94b9f8f7bull : 0x658299dc62ca1bb1ull;
@@ -1101,7 +2265,7 @@ static VkImageView rt05_class_view(const VkExec *ex) {
     const VkTexImage *image = rt03_frame.classes;
     vk_texture_lock();
     int valid = image && vk_texture_slot_token(rt03_frame.class_slot) == rt03_frame.class_token &&
-                vk_texture_cached_slot_locked(rt03_frame.class_slot) == image && !image->gone;
+                vk_texture_cached_slot_locked(rt03_frame.class_slot, NULL) == image && !image->gone;
     VkImageView view = valid ? vk_exec_target_view(image, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_VIEW_TYPE_2D,
                                                     VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0) : VK_NULL_HANDLE;
     vk_texture_unlock();
@@ -1402,8 +2566,17 @@ void vk_dump_rt05_class_drawn(const VkExec *ex, const VkPipeState *state, int tr
     }
 }
 
-void vk_dump_rt05_image_write(const VkExec *ex, const VkTexImage *image) {
+void vk_dump_lighting_image_write(const VkExec *ex, const VkTexImage *image, uint32_t level, uint32_t layer) {
     if (!image || ex->chunked || !vk_dump_geometry_active()) return;
+    if (vk_rt07_local) {
+        // The native R32 sampler view and copied D32 receiver both use mip 0 and layer 0.
+        if (!rt07_receiver_subresource(image->image, level, layer)) return;
+        if (image->image == rt07_points.depth)
+            rt07_points.depth = rt07_points.resolved_depth = VK_NULL_HANDLE;
+        if (image->image == rt07_points.resolved_depth)
+            rt07_points.resolved_depth = VK_NULL_HANDLE;
+        return;
+    }
     rt05_filter_write(ex, image->image, 1, 1);
     // The initial sunlight can be overwritten before pass end publishes its raster image.
     if (vk_rt05_shadows && ex->in_pass && rt03_light.valid &&
@@ -1446,7 +2619,7 @@ static void rt03_lighting_end(VkExec *ex, int pass) {
     }
     rt03_frame.class_green_written = 0;
     if (rt03_light.valid && !rt03_light.invalid) {
-        if (!vk_sun_shadow_copy_mode(ex, &rt03_light.mode)) rt03_light.invalid = 1;
+        if (!vk_rt07_local && !vk_sun_shadow_copy_mode(ex, &rt03_light.mode)) rt03_light.invalid = 1;
         if (rt03_shadows && !rt03_light.invalid && rt03_frame.scene && !rt03_frame.fence &&
             (!vk_rt05_shadows || !rt03_frame.depth_invalid) &&
             rt03_frame.device == rt03_light.device->image && rt03_frame.linear == rt03_light.linear->image) {
@@ -1455,6 +2628,13 @@ static void rt03_lighting_end(VkExec *ex, int pass) {
             rt03_frame.depth[0] = rt03_light.device;
             rt03_frame.depth[1] = rt03_light.linear;
             memcpy(rt03_frame.c4, rt03_light.c4, sizeof rt03_frame.c4);
+            if (vk_rt07_local) {
+                if (ex->nfbl) vk_exec_barrier(ex);
+                vk_scene_capture_sun(ex, rt03_frame.c4, rt03_frame.depth[0], rt03_frame.depth[1],
+                                     ex->color[0].img, VK_NULL_HANDLE, rt03_frame.scene);
+                rt07_points.depth = ex->color[7].format == VK_FORMAT_R32_SFLOAT && rt05_sunlight_target(&ex->color[7]) ?
+                                    ex->color[7].image : VK_NULL_HANDLE;
+            }
         }
     }
     if (rt03_light.valid && !rt03_light.invalid && !vk_rt03_timing) {
@@ -1476,6 +2656,7 @@ static void rt03_lighting_end(VkExec *ex, int pass) {
         }
     }
     memset(&rt03_light, 0, sizeof rt03_light);
+    if (vk_rt07_local) return;
     if (rt03_frame.last_filter && !rt03_frame.class_patch_full &&
         ex->color[0].image == rt03_frame.raster && ex->fence == rt03_frame.fence &&
         ex->color[0].img && !ex->color[0].level && !ex->color[0].base_layer && ex->color[0].samples == 1) {
@@ -1667,6 +2848,72 @@ VkImageView vk_rt03_contact(const VkExec *ex, const VkExecJob *job, VkRt03Contac
     return vk_sun_shadow_status();
 }
 
+static void rt07_dump_proxy(const char *name, uint64_t address, uint64_t size) {
+    VkMemSpan span;
+    if (!address || !size || !vk_mem_resolve(address, size, &span) ||
+        !vk_mem_span_inplace(&span) || vk_mem_gpu_write_pending(address, size))
+        return;
+    char path[500];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        fwrite((const void *)(uintptr_t)address, 1, (size_t)size, f);
+        fclose(f);
+    }
+}
+
+static void rt07_dump_light(Str *out, VkExec *ex, const VkPipeState *state, uint64_t vs, uint64_t fs,
+                            const p_draw_idx *packet, VkViewport viewport) {
+    if (!dump_ubo || vs != 0xa2017299d1a04b7dull || fs != 0x7da836ffc48198f6ull ||
+        ex->pass_w != 800 || ex->pass_h != 448)
+        return;
+    const uint8_t *camera = vk_exec_bound_uniform(ex, GFX_STAGE_FS, 3, 16 * 16, 1);
+    const uint8_t *light = vk_exec_bound_uniform(ex, GFX_STAGE_FS, 4, 8 * 16, 1);
+    if (!camera || !light) {
+        sp(out, "    rt07 point light: no CPU snapshot of the bound blocks\n");
+        return;
+    }
+    sp(out, "    rt07 point light: cull %u front %u count %d instances %d blend %u depth %u/%u/%u\n",
+       state->poly.cull, state->poly.front, packet ? packet->count : 0, packet ? packet->instances : 0,
+       state->color.blend_en, state->ds.dt, state->ds.dw, state->ds.df);
+    sp(out, "    rt07 point viewport: %g %g %g %g %g %g, attachments %u samples %u discard %u alpha %u logic %u stencil %u\n",
+       viewport.x, viewport.y, viewport.width, viewport.height, viewport.minDepth, viewport.maxDepth,
+       ex->pass_ncolor, state->samples, state->raster_discard, state->color.alpha_func,
+       state->color.logic_op, state->ds.st);
+    for (unsigned i = 0; i < 2; i++) {
+        const blend_st *blend = &state->blend[i];
+        sp(out, "    rt07 point blend %u: mask %u op %u source %u destination %u\n",
+           i, vk_pipeline_target_wmask(state, i), blend->eq_rgb, blend->src_rgb, blend->dst_rgb);
+    }
+    if (packet && packet->count == 864) {
+        va_st attr;
+        memcpy(&attr, state->vattr, sizeof attr);
+        const NVNbufferRange *vertices = attr.stream < 16 ? &ex->vbuf[attr.stream] : NULL;
+        sp(out, "    rt07 point proxy: index %llx type %d base %d, vertex %llx bytes %llu format %u offset %u stride %u\n",
+           (unsigned long long)packet->ibuf, packet->itype, packet->base_vertex,
+           (unsigned long long)(vertices ? vertices->address : 0),
+           (unsigned long long)(vertices ? vertices->size : 0), attr.fmt, attr.offset,
+           vertices ? state->vstream[attr.stream].stride : 0);
+        static int exported;
+        if (!exported && vertices && vertices->size <= 65536 && packet->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT) {
+            exported = 1;
+            rt07_dump_proxy("rt07-proxy-indices.bin", packet->ibuf, 864 * sizeof(uint16_t));
+            rt07_dump_proxy("rt07-proxy-vertices.bin", vertices->address, vertices->size);
+        }
+    }
+    for (unsigned bank = 0; bank < 2; bank++) {
+        unsigned rows = bank ? 8 : 16;
+        const uint8_t *bytes = bank ? light : camera;
+        sp(out, "    rt07 bound fs c%u", bank + 3);
+        for (unsigned i = 0; i < rows; i++) {
+            float v[4];
+            memcpy(v, bytes + i * sizeof v, sizeof v);
+            sp(out, "\n      [%u] %a %a %a %a", i, (double)v[0], (double)v[1], (double)v[2], (double)v[3]);
+        }
+        sp(out, "\n");
+    }
+}
+
 void vk_dump_draw(VkExec *ex, const VkPipeState *s, VkPipeline p, const VkPipeInfo *info, VkViewport viewport,
                   const p_draw_idx *verified_packet, int measured_replacement) {
     plat_mutex_lock(&rec_lock);
@@ -1685,6 +2932,7 @@ void vk_dump_draw(VkExec *ex, const VkPipeState *s, VkPipeline p, const VkPipeIn
             rt05_draw_writes(ex, s, gbuffer_depth_update, viewport, measured_replacement);
         }
         rt03_lighting_draw(ex, s, viewport, verified_packet);
+        if (vk_rt07_local) rt07_depth_draw(ex, s, viewport, verified_packet);
     }
     if (vk_rt03_timing) goto out;
     uint64_t th = bindings_hash(ex, info);
@@ -1698,9 +2946,11 @@ void vk_dump_draw(VkExec *ex, const VkPipeState *s, VkPipeline p, const VkPipeIn
         goto out;
     }
     Str b = {0};
-    sp(&b, "vs %016llx fs %016llx prog %llu prim %d\n", (unsigned long long)shader_hash(s->vs),
-       (unsigned long long)shader_hash(s->fs), (unsigned long long)(ex->prog ? ex->prog->serial : 0), s->prim);
+    uint64_t vs = shader_hash(s->vs), fs = shader_hash(s->fs);
+    sp(&b, "vs %016llx fs %016llx prog %llu prim %d\n", (unsigned long long)vs,
+       (unsigned long long)fs, (unsigned long long)(ex->prog ? ex->prog->serial : 0), s->prim);
     describe_bindings(&b, ex, info);
+    rt07_dump_light(&b, ex, s, vs, fs, verified_packet, viewport);
     ents[nents++] = (Ent){p, th, 1, b.s};
 out:
     plat_mutex_unlock(&rec_lock);
@@ -1748,6 +2998,39 @@ static void pass_decide(int same_targets) {
     if (!pass_skip) copied++;
 }
 
+static void rt07_copy_resolved_depth(VkExec *ex) {
+    if (!rt07_points.copy_pending) return;
+    rt07_points.copy_pending = 0;
+    if (ex->fence != rt03_frame.fence || pass_draws - rt07_points.no_color_depth_draws != 1 || !rt07_points.resolved_depth ||
+        rt07_points.resolved_depth != ex->depth.image || !ex->depth.img ||
+        ex->depth.img->image != ex->depth.image || !(ex->depth.img->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
+        return;
+    VkDescriptorBufferInfo storage = vk_rt07_scene_binding();
+    if (!storage.buffer || storage.range < VK_RT07_STORAGE_BYTES) return;
+    if (ex->nfbl) vk_exec_barrier(ex);
+
+    // The resolve may skip tiles. Compare against what it actually left in D32, with no guest readback.
+    VkMemoryBarrier2 barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+        .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT};
+    VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &barrier};
+    vkCmdPipelineBarrier2(ex->cb, &dep);
+    const VkBufferImageCopy copy = {.bufferOffset = storage.offset + VK_RT07_DEPTH_OFFSET,
+        .imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1},
+        .imageExtent = {VK_RT07_DEPTH_W, VK_RT07_DEPTH_H, 1}};
+    vkCmdCopyImageToBuffer(ex->cb, ex->depth.image, VK_IMAGE_LAYOUT_GENERAL, storage.buffer, 1, &copy);
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    vkCmdPipelineBarrier2(ex->cb, &dep);
+    ex->recorded += 3;
+    rt07_points.resolved_address = ex->depth.img->addr;
+    rt07_points.depth_copied = 1;
+}
+
 void vk_dump_pass_end(VkExec *ex) {
     plat_mutex_lock(&rec_lock);
     if (!active()) goto out;
@@ -1756,8 +3039,9 @@ void vk_dump_pass_end(VkExec *ex) {
         if (vk_dump_geometry_active()) {
             vk_scene_capture_pass_end(ex, (unsigned)n);
             rt03_lighting_end(ex, n);
+            if (vk_rt07_local) rt07_copy_resolved_depth(ex);
         }
-        pass_draws = 0;
+        pass_draws = rt07_points.no_color_depth_draws = 0;
         goto out;
     }
     uint64_t sig = targets_sig(ex);
@@ -1785,7 +3069,7 @@ void vk_dump_pass_end(VkExec *ex) {
     else nluts = 0;
     buf_snap(ex, n);
     fflush(passes_f);
-    nents = ents_over = pass_draws = 0;
+    nents = ents_over = pass_draws = rt07_points.no_color_depth_draws = 0;
 out:
     plat_mutex_unlock(&rec_lock);
 }
@@ -1915,26 +3199,31 @@ void vk_dump_init(int before_guest) {
     const char *ambient = cfg_get("TOTK_DUMP_RT06");
     int ambient_requested = (!burst || !*burst) && ambient && *ambient;
     if (ambient_requested) burst = ambient;
+    const char *local = cfg_get("TOTK_DUMP_RT07");
+    int local_requested = (!burst || !*burst) && local && *local;
+    if (local_requested) burst = local;
     int requested = burst && *burst;
-    if (before_guest != requested || (!before_guest && rt05_burst)) return;
+    int startup_burst = requested && !local_requested;
+    if (before_guest != startup_burst || (!before_guest && (rt05_burst || vk_rt07_local))) return;
     vk_rt06_ambient = ambient_requested;
-    if (before_guest && (!rt05_mode() || (rt_config()->gpu && !strcmp(rt_config()->gpu, "null")) || !vk_init()))
-        return;
+    if (before_guest && (!rt05_mode() ||
+        (rt_config()->gpu && !strcmp(rt_config()->gpu, "null")) || !vk_init())) return;
+    vk_rt07_local = local_requested;
     const char *d = cfg_get("TOTK_DUMP_DIR");
     const char *shadow = cfg_get("TOTK_DUMP_RT03");
     const char *dynamic = cfg_get("TOTK_DUMP_RT04");
-    rt05_burst = requested;
+    rt05_burst = startup_burst;
     if (rt05_burst) {
         vk_rt05_shadows = rt05_mode();
         if (!vk_rt05_shadows) return;
         const char *debug = cfg_get(vk_rt06_ambient ? "TOTK_RT06_DEBUG" : "TOTK_RT05_DEBUG");
         vk_rt05_debug = debug && !strcmp(debug, "1");
     }
-    const char *geometry = rt05_burst ? burst : dynamic && *dynamic ? dynamic :
+    const char *geometry = requested ? burst : dynamic && *dynamic ? dynamic :
                            shadow && *shadow ? shadow : cfg_get("TOTK_DUMP_RT02");
     if (geometry && *geometry) {
-        int rt04 = rt05_burst || (dynamic && *dynamic);
-        rt04_steps = capture_times(geometry, rt04_times, rt04 && !rt05_burst ? sizeof rt04_times / sizeof *rt04_times : 1);
+        int rt04 = requested || (dynamic && *dynamic);
+        rt04_steps = capture_times(geometry, rt04_times, rt04 && !requested ? sizeof rt04_times / sizeof *rt04_times : 1);
         if (!rt04_steps)
             rt_log("rt02 capture: specify 1 to 3600000 world milliseconds");
         else if (rt04_steps > 1 && !(cfg_get("TOTK_RT03_TIMING") && cfg_bool("TOTK_RT03_TIMING")))
@@ -1946,9 +3235,9 @@ void vk_dump_init(int before_guest) {
             geometry_world_us = rt04_times[0];
             vk_rt04_capture = rt04;
             vk_rt04_tracking = rt04_steps > 1;
-            if (rt05_burst) rt04_steps = RT05_FRAMES;
+            if (requested) rt04_steps = RT05_FRAMES;
             int timing = cfg_get("TOTK_RT03_TIMING") && cfg_bool("TOTK_RT03_TIMING");
-            const char *probe = rt04 && !rt05_burst && !timing ? cfg_get("TOTK_RT04_PROBE_INDICES") : NULL;
+            const char *probe = rt04 && !requested && !timing ? cfg_get("TOTK_RT04_PROBE_INDICES") : NULL;
             if (probe && *probe) {
                 char *end;
                 unsigned long count = strtoul(probe, &end, 10);
@@ -1956,24 +3245,30 @@ void vk_dump_init(int before_guest) {
             }
             rt03_capture = vk_rt04_capture || (shadow && *shadow);
             const char *apply = vk_rt04_capture ? "TOTK_RT04_SHADOWS" : "TOTK_RT03_SHADOWS";
-            rt03_shadows = rt05_burst || vk_rt04_probe_indices || (rt03_capture && cfg_get(apply) && cfg_bool(apply));
+            rt03_shadows = requested || vk_rt04_probe_indices || (rt03_capture && cfg_get(apply) && cfg_bool(apply));
         }
     }
-    if ((rt05_burst || (dynamic && *dynamic) || (shadow && *shadow)) && !rt03_capture) return;
+    if ((requested || (dynamic && *dynamic) || (shadow && *shadow)) && !rt03_capture) return;
     const char *e = cfg_get("TOTK_DUMP");
     dump_frame = geometry_world_us ? UINT64_MAX : e && *e ? strtoull(e, NULL, 10) : 0;
     if (!dump_frame) return;
-    if (rt05_burst || (rt03_capture && cfg_get("TOTK_RT03_TIMING") && cfg_bool("TOTK_RT03_TIMING"))) {
+    if (requested || (rt03_capture && cfg_get("TOTK_RT03_TIMING") && cfg_bool("TOTK_RT03_TIMING"))) {
         if (!rt03_shadows) return;
-        // RT05 reaches this initialization before guest startup, while no game textures are resident.
-        uint64_t started = rt05_burst ? plat_now_ms() : 0;
+        if (vk_rt07_local) {
+            vk_rt03_timing = 1;
+            return;
+        }
+        // RT05 and RT06 reserve their caster resources before guest startup.
+        uint64_t started = requested ? plat_now_ms() : 0;
         if (!vk_sun_shadow_prepare() || !vk_scene_capture_allocate(1)) {
             rt_log("rt03: timing run could not reserve the shadow resources");
             vk_sun_shadow_release();
+            dump_frame = 0;
+            geometry_world_us = 0;
             return;
         }
-        if (rt05_burst) rt_log("rt05: shadow resources ready before guest startup in %llu ms",
-                               (unsigned long long)(plat_now_ms() - started));
+        if (requested) rt_log("rt05: shadow resources ready before guest startup in %llu ms",
+                              (unsigned long long)(plat_now_ms() - started));
         vk_rt03_timing = 1;
         return;
     }
@@ -2028,6 +3323,21 @@ static void rt03_timing_complete(void *arg) {
 void vk_dump_present(uint64_t frame) {
     if (geometry_world_us && dump_frame == UINT64_MAX) {
         int64_t world_us = frame_step_world_us();
+        int64_t remaining = geometry_world_us - world_us;
+        // RT07 avoids taking allocator headroom from the guest's title screen and first load.
+        if (vk_rt07_local && !rt07_resources_ready && world_us > 0 && remaining <= 2000000) {
+            uint64_t started = plat_now_ms();
+            if (!vk_scene_capture_supported() || !vk_sun_shadow_prepare() || !vk_scene_capture_allocate(1)) {
+                rt_log("rt07: shadow resources unavailable, using raster local lighting");
+                vk_sun_shadow_release();
+                dump_frame = geometry_world_us = 0;
+                vk_rt03_timing = vk_rt07_local = 0;
+                return;
+            }
+            rt07_resources_ready = 1;
+            rt_log("rt07: shadow resources ready at world %lld us in %llu ms", (long long)world_us,
+                   (unsigned long long)(plat_now_ms() - started));
+        }
         if (world_us >= geometry_world_us) {
             if (rt04_previous_fence) {
                 // The cache is bounded to one allocation, so never overwrite an in-flight frame.
@@ -2038,10 +3348,10 @@ void vk_dump_present(uint64_t frame) {
             dump_frame = frame + 1;
             if (vk_rt03_timing) vk_dump_armed = 1;
         }
-        // Warm RT05's capture variants near the requested scene, after unrelated load-time pipeline work.
-        int64_t remaining = geometry_world_us - world_us;
+        // Warm capture variants near the requested scene, after unrelated load-time pipeline work.
         vk_rt03_warm = vk_rt03_timing && world_us > 0 && remaining > 50000 && !(frame & 31) &&
-                       (!rt05_burst || (remaining <= 2000000 && rt05_mode() && vk_scene_capture_supported()));
+                       (!(rt05_burst || vk_rt07_local) ||
+                        (remaining <= 2000000 && (vk_rt07_local || rt05_mode()) && vk_scene_capture_supported()));
         if (rt05_burst && vk_rt03_warm) {
             static int reported;
             if (!reported) {
@@ -2057,7 +3367,8 @@ void vk_dump_present(uint64_t frame) {
     plat_mutex_unlock(&rec_lock);
     if (vk_rt03_timing) {
         vk_rt03_ready = vk_dump_armed = 0;
-        if (rt05_burst && ++rt04_step < rt04_steps) {
+        if (vk_rt07_local) rt07_present_points();
+        if ((rt05_burst || vk_rt07_local) && ++rt04_step < rt04_steps) {
             // RT04 owns one host-written caster arena. Its last reader must retire before the next scene records.
             if (vk_sync_fence_wait(vk_sync_issued(), UINT64_MAX)) {
                 vk_scene_capture_reset();

@@ -85,6 +85,8 @@ typedef struct VkExecJob {
 // An OP_UPDATE_UB of the submission: [lo, hi) of guest memory takes data (vk_exec_draw.c ubo_ptr reads them).
 typedef struct { uint64_t lo, hi; const uint8_t *data; } VkExecUpd;
 
+enum { VK_EXEC_CALL_DEPTH = 8 };
+
 struct VkExecDraw;   // vk_exec_draw.c: the memos and command buffer state of one recording context
 
 // The replay state and one recording context. NVN state is queue state and carries over from one submission to the
@@ -208,6 +210,11 @@ typedef struct VkExec {
     const uint32_t *wpos;                // the positions of the draws and dispatches among those ops (vk_exec_draw_writes)
     uint32_t wpos_i, wpos_end;           // the next of them, and the end of the chunk's
     uint32_t pos;                        // ops of the submission up to and with it (the scan's too)
+
+    // RT07 uses the remainder of the current synchronous submission to resolve uncertain motion.
+    const op_hdr *rt07_op, *rt07_returns[VK_EXEC_CALL_DEPTH];
+    const uint64_t *rt07_handles;
+    unsigned rt07_call_depth, rt07_handle_count;
 } VkExec;
 
 #define VK_EXEC_STATE_BEGIN offsetof(VkExec, rt)
@@ -222,11 +229,15 @@ void vk_exec_pass_end(VkExec *ex);
 // it. Skipped when nothing was recorded since the last one.
 void vk_exec_barrier(VkExec *ex);
 int vk_exec_barrier_merge_on(void);   // TOTK_BARRIER_MERGE, read once (vk_exec.c barrier_merges)
+int vk_exec_barrier_may_merge(const VkExec *ex, int bits);
 // UpdateUniformBuffer overlays (vk_exec_draw.c): the copies into the real buffers that updates inside a pass left for
 // the next barrier (barrier_to records them first), and a GPU write of another kind into [addr, addr+n) of this
 // submission (a copy, a fill, a storage write), which retires the overlays it touches.
 void vk_exec_ub_flush(VkExec *ex);
-int vk_exec_ub_pending(const VkExec *ex);   // overlaid updates of ex's submission wait for their copies
+int vk_exec_ub_pending(const VkExec *ex);
+// Disabled overlays or an already-recorded foreign write force the uniform update to use a barrier.
+int vk_exec_ub_overlay_blocked(const VkExec *ex, uint64_t addr, uint64_t size);
+int vk_exec_ub_tracks_foreign_writes(const VkExec *ex, int after_update);   // overlaid updates of ex's submission wait for their copies
 void vk_exec_ub_foreign(VkExec *ex, uint64_t addr, uint64_t n);
 void vk_exec_ub_perf(void);
 // vk_texture.c (TOTK_TEX_ALIAS): commands that must run at the replay's current position. vk_exec_inline_begin returns
@@ -254,10 +265,15 @@ int vk_exec_draw_samples(VkExec *ex, const GfxShader *fs, const VkTexImage *img)
 // The recording threads of the chunked replay as this run read TOTK_REPLAY_WORKERS (0 off), -1 before the first
 // submission read it (the settings menu shows it).
 int vk_exec_replay_workers(void);
+// The native draw may store through a graphics-stage descriptor.
+int vk_exec_shader_may_write_storage(const GfxShader *shader);
 // vk_exec_draw.c, for the state scan of a chunked replay: the storage ranges the shaders of a draw (dispatch 0) or a
 // dispatch at state s write, as {address, size} into out; their count, or -1 when there are more than max or a stage's
 // shader is not known yet (no context has translated it). Reads uniform blocks through s->upd like a chunk.
 int vk_exec_draw_writes(const VkExec *s, int dispatch, uint64_t (*out)[2], int max);
+int vk_exec_resolve_draw_indices(const p_draw_idx *d, uint64_t bytes, uint32_t index_size, VkMemSpan *span, int report);
+int vk_exec_resolve_indirect(uint64_t address, uint64_t bytes, VkMemSpan *span);
+int vk_exec_resolve_draw_indirect(const p_draw_idx_ind *draw, VkMemSpan *args, VkMemSpan *indices, int report);
 // vk_exec_draw.c: the vertex and fragment shader of the last draw recorded into this command buffer (NULL: none yet).
 void vk_exec_draw_shaders(const VkExec *ex, const GfxShader **vs, const GfxShader **fs);
 VkBuffer vk_exec_inline_buffer(VkDeviceSize size);
@@ -267,8 +283,30 @@ void vk_exec_bc_gone(VkImage image);
 extern int vk_hdr_track;
 void vk_hdr_draw(VkExec *ex, const VkPipeInfo *info);
 // Scissor 0 clipped to the render area of the open pass; extent 0: nothing to draw.
+static inline int vk_exec_target_has_storage(const tex_t *tex) {
+    return tex && tex->mem;
+}
+static inline const VkExecTarget *vk_exec_clear_color_target(const VkExecTarget *colors, int count, int index) {
+    return index >= 0 && index < count && colors[index].image ? &colors[index] : NULL;
+}
+static inline VkImageAspectFlags vk_exec_clear_ds_aspects(const p_clear_ds *clear, VkImageAspectFlags bound) {
+    VkImageAspectFlags requested = clear->depth_mask ? VK_IMAGE_ASPECT_DEPTH_BIT : 0;
+    if ((clear->stencil_mask & 255) == 255) requested |= VK_IMAGE_ASPECT_STENCIL_BIT;
+    return requested & bound;
+}
+// Resolves the native view from cached metadata without uploading or rebinding storage.
+int vk_exec_peek_render_target(const tex_t *tex, const view_t *view, int has_view, int depth_slot, VkExecTarget *target);
+static inline void vk_exec_target_extent(const VkExecTarget *target, uint32_t *w, uint32_t *h, uint32_t *scale) {
+    if (target->width < *w) *w = target->width;
+    if (target->height < *h) *h = target->height;
+    if (target->scale > *scale) *scale = target->scale;
+}
 VkRect2D vk_exec_scissor(const VkExec *ex);
+VkRect2D vk_exec_scissor_for_extent(const p_scissor *scissor, uint32_t width, uint32_t height, uint32_t scale);
 void vk_exec_noatt_dims(const VkExec *ex, uint32_t *w, uint32_t *h);   // pass size when no attachment is set
+static inline int vk_exec_noatt_extent_grows(uint32_t w, uint32_t h, uint32_t open_w, uint32_t open_h) {
+    return w > open_w || h > open_h;
+}
 // 1: every target of the current pass (any 1: at least one, and not only the depth target while a colour target is
 // rendered for the first time) was rendered in the previous presented frame (per-frame targets); 0 otherwise, or when
 // the pass has none.
@@ -332,6 +370,18 @@ typedef struct {
     uint32_t debug;
 } VkSunReceiverParams;
 int vk_sun_shadow_prepare(void);
+extern int vk_rt07_local;
+uint32_t *vk_rt07_light_spirv(const uint32_t *source, size_t words, uint16_t binding, size_t *result_words);
+VkDescriptorBufferInfo vk_rt07_scene_binding(void);
+int vk_rt07_scene_built(void);
+const GfxShader *vk_rt07_point_shader(VkExec *ex, const VkPipeState *state, const p_draw_idx *packet,
+                                     VkViewport viewport);
+void vk_rt07_plan_draw(const VkExec *ex, const p_draw_idx *packet);
+int vk_rt07_point_ready(uint64_t draw_number);
+void vk_rt07_point_recorded(void);
+void vk_rt07_point_timestamp(VkExec *ex, int end);
+const uint8_t *vk_exec_snapshot_uniform(VkExec *ex, int stage, int slot, uint64_t bytes);
+const uint8_t *vk_exec_snapshot_binding(const VkExec *ex, const p_bind_buf *binding, uint64_t bytes);
 int vk_sun_shadow_mode_prepare(void);
 int vk_sun_shadow_copy_mode(VkExec *ex, const VkDescriptorBufferInfo *source);
 void vk_sun_shadow_copy_filter(VkExec *ex, const VkDescriptorBufferInfo *lighting, const VkDescriptorBufferInfo *camera);
@@ -366,7 +416,7 @@ VkImageView vk_scene_capture_sun(VkExec *ex, const float *c4, const VkTexImage *
 extern int vk_rt03_ready, vk_rt03_timing, vk_rt03_warm;
 extern int vk_rt04_capture, vk_rt04_tracking;
 extern int vk_rt05_shadows, vk_rt05_debug;
-int vk_dump_rt05_pending(void);
+int vk_dump_verified_inputs_pending(void);
 extern unsigned vk_rt04_probe_indices;
 extern int vk_rt06_ambient;
 enum { VK_SUN_DEBUG_CUTOUT = 1, VK_SUN_DEBUG_MOTION = 2, VK_SUN_DEBUG_AMBIENT = 32 };
@@ -387,11 +437,12 @@ VkDescriptorBufferInfo vk_exec_zero_uniform(uint64_t bytes);
 const VkTexImage *vk_exec_bound_sampled_locked(VkExec *ex, int stage, int slot, VkDescriptorImageInfo *out,
                                                uint32_t *mapping);
 VkDescriptorBufferInfo vk_exec_uniform_descriptor(VkExec *ex, int gfx_stage, int slot, uint64_t bytes);
+VkDescriptorBufferInfo vk_exec_storage_descriptor(VkExec *ex, int gfx_stage, int slot, uint64_t bytes);
 const uint8_t *vk_exec_bound_uniform(VkExec *ex, int gfx_stage, int slot, uint64_t bytes, int allow_scratch);
 void vk_dump_draw(VkExec *ex, const VkPipeState *s, VkPipeline p, const VkPipeInfo *info, VkViewport viewport,
                   const p_draw_idx *verified_packet, int measured_replacement);
 void vk_dump_dispatch(VkExec *ex, const GfxShader *cs, VkPipeline p, const VkPipeInfo *info, const p_dispatch *d);
-void vk_dump_rt05_image_write(const VkExec *ex, const VkTexImage *image);
+void vk_dump_lighting_image_write(const VkExec *ex, const VkTexImage *image, uint32_t level, uint32_t layer);
 void vk_dump_copy(VkExec *ex, uint32_t op, const void *payload);   // before a copy or texture clear is replayed
 void vk_dump_present(uint64_t frame);    // vk_be_present: waits for the dump frame's copies and closes the logs
 
@@ -408,6 +459,7 @@ void vk_exec_op_draw(VkExec *ex, uint32_t op, const void *payload);
 int vk_exec_bind(VkExec *ex, uint32_t op, const void *payload);   // a bind op's writes into ex; 1: VkExecDraw.bind_gen
 // The aspect a sampled view of img reads (vk_exec_draw.c get_view): stencil for a view in STENCIL depth-stencil mode.
 VkImageAspectFlags vk_exec_view_aspect(const VkTexImage *img, const view_t *v, int hv);
+int vk_exec_color_view_format(const tex_t *tex, const view_t *view, int blocks, VkFormat *format);
 VkImageView vk_exec_target_view(const VkTexImage *img, VkFormat format, VkImageViewType type, uint32_t aspect,
                                 uint32_t level, uint32_t base, uint32_t layers, int blocks);   // kept for the image's life
 // vk_exec_xfer.c: OP_COPY_B2B, OP_COPY_B2T, OP_COPY_T2B, OP_COPY_T2T, OP_CLEAR_TEX, OP_SIGNAL_EVENT, OP_REPORT_COUNTER,
@@ -423,9 +475,17 @@ extern VkImageView vk_dlaa_swap_view;
 // the op's place in the submission. 1 when one of them has no entry yet.
 int vk_exec_xfer_revive(uint32_t op, const void *payload, uint32_t pos);
 int vk_exec_xfer_scan(VkExec *ex, uint32_t op, const void *payload);
+// The next writable copy or fill chunk before mirror selection, or zero when replay would stop.
+// Return the possible write size and tell the caller if this chunk is definitely admitted.
+uint64_t vk_exec_buffer_copy_write(uint64_t src, uint64_t dst, uint64_t left, VkMemSpan *span, int *admitted);
+uint64_t vk_exec_buffer_fill_write(uint64_t dst, uint64_t left, VkMemSpan *span);
 // The guest memory a COPY_B2B, COPY_T2B or CLEAR_BUF op makes the GPU write, as far as the scan can tell without the
 // texture's image: [*addr, *addr + return value).
 uint64_t vk_exec_xfer_written(const VkExec *ex, uint32_t op, const void *payload, uint64_t *addr);
+uint64_t vk_exec_image_copy_buffer_size(const VkExec *ex, const p_copy_b2t *copy);
+int vk_exec_peek_buffer_image_copy(const VkExec *ex, const p_copy_b2t *p, uint64_t *bytes, VkMemSpan *span);
+int vk_exec_image_copy_may_record(const VkExec *ex, uint32_t op, const void *payload);
+int vk_exec_texture_clear_may_record(const p_clear_tex *p);
 // vk_contact.c: a pass about to begin (its targets resolved, no pass open), and a dispatch or copy about to be recorded.
 // vk_contact_plan is what they do in replay order (pass: the first; else the second), for the scan; 1: a march is due (j).
 void vk_contact_pass_begin(VkExec *ex);

@@ -273,9 +273,10 @@ int main(void) {
         replay = (ROOT / 'runtime' / 'vk_exec.c').read_text()
         self.assertIn('vk_dump_init(0)', replay)
         present = dump.index('static void rt03_timing_complete(')
-        timing_start = dump.index('    if (rt05_burst || (rt03_capture && cfg_get("TOTK_RT03_TIMING")', init)
+        timing_start = dump.index('    if (requested || (rt03_capture && cfg_get("TOTK_RT03_TIMING")', init)
         timing_end = dump.index('    const char *lf =', timing_start)
-        arm_timing = 'static void arm_timing(void) {\n' + dump[timing_start:timing_end] + '}\n'
+        arm_timing = ('static void arm_timing(void) {\n'
+                      '    int requested = rt05_burst || vk_rt07_local;\n' + dump[timing_start:timing_end] + '}\n')
         declarations = """
 #include <assert.h>
 #include <stdint.h>
@@ -286,18 +287,19 @@ static uint64_t dump_frame = 12, log_from;
 static int64_t geometry_world_us = 6000000, rt04_times[8];
 static unsigned rt04_step, rt04_steps;
 static uint64_t rt04_previous_fence, issued, done;
-static int vk_rt04_tracking, resets, rt05_burst, vk_rt05_shadows, vk_rt06_ambient, mode;
+static int vk_rt04_tracking, resets, rt05_burst, vk_rt05_shadows, vk_rt06_ambient, vk_rt07_local, mode;
 static int rt05_mode(void) { return vk_rt06_ambient ? 1 : mode; }
 #include <string.h>
-static const char *request, *ambient_request;
+static const char *request, *ambient_request, *local_request;
 static struct { const char *gpu; } config;
 #define rt_config() (&config)
-static int routed, device_starts, boot_setup, fail_arena, fail_sun, releases;
+static int routed, device_starts, boot_setup, fail_arena, fail_sun, releases, rt07_resources_ready;
 static uint64_t plat_now_ms(void) { return 0; }
 static int vk_init(void) { device_starts++; return 1; }
 static const char *cfg_get(const char *name) {
     if (!strcmp(name, "TOTK_DUMP_RT05")) return request;
     if (!strcmp(name, "TOTK_DUMP_RT06")) return ambient_request;
+    if (!strcmp(name, "TOTK_DUMP_RT07")) return local_request;
     return "1";
 }
 #define cfg_bool(name) 1
@@ -322,12 +324,13 @@ static void vk_sun_shadow_save_mode(const char *out) { (void)out; }
 static uint64_t vk_sync_issued(void) { return issued; }
 static uint64_t vk_sync_fence_done(void) { return done; }
 static void vk_scene_capture_reset(void) { resets++; }
+static void rt07_present_points(void) {}
 static void vk_completion_add(uint64_t fence, void (*complete)(void *), void *arg) {
     (void)fence; complete(arg);
 }
 static void rt_log(const char *message, ...) { (void)message; }
 static int64_t mock_world = -1;
-static int64_t frame_step_world_us(void) { return mock_world < 0 ? geometry_world_us : mock_world; }
+static int64_t frame_step_world_us(void) { return mock_world == -1 ? geometry_world_us : mock_world; }
 static void plat_mutex_lock(int *lock) { (void)lock; }
 static void plat_mutex_unlock(int *lock) { (void)lock; }
 static void vk_sync_finish(void) { drains++; }
@@ -399,9 +402,14 @@ int main(void) {
     boot_setup = 1;
     fail_sun = 1;
     arm_timing();
+    assert(!dump_frame && !geometry_world_us);
+    dump_frame = UINT64_MAX;
+    geometry_world_us = 26000000;
     fail_sun = 0; fail_arena = 1;
     arm_timing();
-    assert(!vk_rt03_timing && releases == 2);
+    assert(!dump_frame && !geometry_world_us && !vk_rt03_timing && releases == 2);
+    dump_frame = UINT64_MAX;
+    geometry_world_us = 26000000;
     fail_arena = 0;
     int before = allocations, previous_sun = sun_prepares;
     arm_timing();
@@ -457,6 +465,42 @@ int main(void) {
     mode = 1;
     route(1);
     assert(!vk_rt06_ambient && routed == 4 && device_starts == 3);
+
+    request = NULL;
+    local_request = "12000";
+    route(1); // An existing RT06 request keeps its precedence.
+    assert(vk_rt06_ambient && !vk_rt07_local && routed == 5);
+    ambient_request = NULL;
+    mode = 0;
+    route(1);
+    assert(!vk_rt07_local && routed == 5 && device_starts == 4);
+    route(0);
+    assert(vk_rt07_local && !vk_rt06_ambient && routed == 6 && device_starts == 4);
+
+    dump_frame = UINT64_MAX;
+    geometry_world_us = 12000000;
+    vk_rt03_timing = 0;
+    before = allocations;
+    previous_sun = sun_prepares;
+    arm_timing();
+    assert(vk_rt03_timing && sun_prepares == previous_sun && allocations == before);
+    mock_world = -2;
+    vk_dump_present(32);
+    assert(!vk_rt03_warm && !rt07_resources_ready && sun_prepares == previous_sun);
+    mock_world = 9999999;
+    vk_dump_present(64);
+    assert(!vk_rt03_warm && !rt07_resources_ready && sun_prepares == previous_sun);
+    mock_world = 10000000;
+    vk_dump_present(96);
+    assert(vk_rt03_warm && rt07_resources_ready && sun_prepares == previous_sun + 1 && allocations == before + 1);
+    vk_dump_present(97);
+    assert(sun_prepares == previous_sun + 1 && allocations == before + 1);
+
+    rt07_resources_ready = 0;
+    fail_arena = 1;
+    vk_dump_present(98);
+    assert(!vk_rt07_local && !vk_rt03_timing && !dump_frame && !geometry_world_us);
+    assert(releases == 3 && !rt07_resources_ready);
 
     return 0;
 }

@@ -92,6 +92,10 @@ replay setup. Set `TOTK_RT06_DEBUG=1` to export the raw and reconstructed signal
 [RT06 stage](ray-tracing/stages/RT06-ambient-occlusion.md).
 
 
+RT07 uses `TOTK_DUMP_RT07=<world milliseconds>` to request an experimental local-shadow burst
+for the verified warm point-light family. See the [RT07 stage](ray-tracing/stages/RT07-local-lighting.md).
+
+
 ## Automated tests and test hooks
 
 | Setting | What it does | Effect of changing it | Safety |

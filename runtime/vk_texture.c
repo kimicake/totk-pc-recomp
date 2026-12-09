@@ -1513,6 +1513,18 @@ void vk_texture_debug(const VkTexImage *img, uint32_t *uploads, int *last_change
     unlock();
 }
 
+int vk_texture_peek(const tex_t *t, VkTexImage *image) {
+    if (!t || !t->mem) return 0;
+    TexKey key;
+    make_key(t, &key);
+    lock();
+    const Tex *e = nvn_hm_get(&by_key, &key);
+    int found = e && !e->pub.gone;
+    if (found) *image = e->pub;
+    unlock();
+    return found;
+}
+
 const VkTexImage *vk_texture_get(const tex_t *t) {
     if (!t || !t->mem) return NULL;
     lock();
@@ -1791,11 +1803,13 @@ const VkTexImage *vk_texture_by_id(int id, view_t *view, int *has_view) {
     return r;
 }
 
-const VkTexImage *vk_texture_cached_slot_locked(int id) {
+const VkTexImage *vk_texture_cached_slot_locked(int id, int *has_view) {
     if (id < 0 || id >= ntslots || !tslots[id].used) return NULL;
     const TexSlot *s = &tslots[id];
     uint32_t index = sinfo[id] & 0xffff;
-    return s->ce && s->cgen == agen[index] && arev[index] != submit_epoch ? &s->ce->pub : NULL;
+    if (!s->ce || s->cgen != agen[index] || arev[index] == submit_epoch) return NULL;
+    if (has_view) *has_view = s->chas_view;
+    return &s->ce->pub;
 }
 
 const VkTexImage *vk_texture_by_id_locked(int id, view_t *view, int *has_view) {

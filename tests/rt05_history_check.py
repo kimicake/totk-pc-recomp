@@ -25,25 +25,55 @@ def class_clear_case():
 
     harness = r'''
 #include "vk_exec.h"
+#include "vk_rt07_depth.h"
 static int rt03_shadows = 1, rt03_capture = 1, pass_draws;
 #define active() 1
 #define plat_mutex_lock(...) ((void)0)
 #define plat_mutex_unlock(...) ((void)0)
-int vk_dump_armed = 1, vk_rt05_shadows = 1, vk_rt03_ready, vk_rt06_ambient;
+int vk_dump_armed = 1, vk_rt05_shadows = 1, vk_rt03_ready, vk_rt06_ambient, vk_rt07_local;
+static struct {
+    VkImage depth, resolved_depth, tile_depth;
+    VkDescriptorBufferInfo tiles;
+    uint64_t tile_fence, linear_address, linear_serial, resolved_address;
+    int copy_pending, depth_copied, no_color_depth_draws;
+} rt07_points;
+#define vk_rt07_point_timestamp(...) ((void)0)
+#define vk_rt07_point_recorded() ((void)0)
 static int vk_rt04_probe_indices_test;
 #define vk_rt04_probe_indices vk_rt04_probe_indices_test
 static VkTexImage ids, unrelated;
 static tex_t tex, other_tex;
 static const VkTexImage *bound = &ids;
-static unsigned token = 17, writes;
-static float test_c4[148 * 4], test_c11[26 * 4];
-#define vk_exec_bound_uniform(ex,stage,slot,n,temp) ((const uint8_t*)((slot)==11 ? test_c11 : test_c4))
+static unsigned token = 17, writes, depth_copies;
+static void fake_depth_copy(VkBufferImageCopy copy) {
+    assert(copy.bufferOffset == VK_RT07_DEPTH_OFFSET && copy.imageSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT);
+    assert(copy.imageExtent.width == VK_RT07_DEPTH_W && copy.imageExtent.height == VK_RT07_DEPTH_H);
+    depth_copies++;
+}
+
+static float test_c4[148 * 4], test_c11[26 * 4], resolve_vs[148 * 4], resolve_fs[7 * 4];
+static VkDescriptorBufferInfo resolve_tiles;
+static VkDescriptorBufferInfo fixture_storage(uint64_t bytes) {
+    return resolve_tiles.range >= bytes ? resolve_tiles : (VkDescriptorBufferInfo){0};
+}
+static const uint8_t *fixture_uniform(const VkExec *ex, int stage, int slot) {
+    if (slot != 3) return (const uint8_t *)(slot == 11 ? test_c11 : test_c4);
+    int nvn = stage == GFX_STAGE_VS ? NVN_SHADER_STAGE_VERTEX : NVN_SHADER_STAGE_FRAGMENT;
+    if (!ex->ubo[nvn][0].addr) return NULL;
+    return (const uint8_t *)(stage == GFX_STAGE_VS ? resolve_vs : resolve_fs);
+}
+#define vk_exec_bound_uniform(ex,stage,slot,n,temp) fixture_uniform(ex,stage,slot)
+#define vk_exec_storage_descriptor(ex,stage,slot,bytes) fixture_storage(bytes)
 #define vk_dump_geometry_active() 1
 #define shader_hash(fs) ((fs) ? (uint64_t)(uintptr_t)(fs) : 0xab5dc86e95207e85ull)
 static VkRect2D test_scissor = {{0,0},{1600,896}};
 #define vk_exec_scissor(ex) test_scissor
 #define vk_pipeline_volume_bias(state) 0
-#define vk_pipeline_target_wmask(state, i) (((state)->chmask.mask >> (4 * (i))) & 15)
+uint32_t vk_pipeline_target_wmask(const VkPipeState *state, int i) {
+    uintptr_t fs = (uintptr_t)state->fs;
+    if (fs == 0xab5dc86e95207e85ull || fs == 0x9e3096252731437bull) return 0;
+    return (state->chmask.mask >> (4 * i)) & 15;
+}
 #define vk_texture_by_id(id, view, override) ((id) == 1 ? &ids : &unrelated)
 #define vk_texture_lock() ((void)0)
 #define vk_texture_unlock() ((void)0)
@@ -67,7 +97,7 @@ static int fixture_sampler(samp_par *s) {
 #define vk_sampler_params(id, s) fixture_sampler(s)
 #define gfx_shader_outputs(fs, o) ((o)[0]=(GfxShaderIo){.comps=color_components},1u)
 #define vk_texture_slot_token(slot) (token)
-#define vk_texture_cached_slot_locked(slot) (bound)
+#define vk_texture_cached_slot_locked(slot, has_view) (bound)
 #define vk_exec_target_view(...) ((VkImageView)(uintptr_t)1)
 // The recording stubs intentionally leave some production parameters and locals unused.
 #pragma clang diagnostic push
@@ -80,10 +110,23 @@ static int fixture_sampler(samp_par *s) {
     harness += section(dump, 'int vk_rt05_scene_mask_pending(', 'static int rt03_gbuffer(')
     harness += section(dump, '#define RT05_COMPOSITE_FS', 'static size_t rt05_coverage_spirv(')
     harness += section(dump, 'int vk_rt03_sun_pending(', 'VkImageView vk_rt03_sun_view(')
-    harness += section(dump, 'static int rt05_fullscreen_producer(', 'static void rt03_lighting_draw(')
+    harness += section(dump, 'static int rt05_fullscreen_producer(', 'enum {\n    RT07_LIGHT_LIMIT')
+    harness += section(dump, 'static int rt07_receiver_subresource(', 'static int rt07_pass_preserves_inputs(')
+    harness += section(dump, 'static int rt07_depth_quad(', 'static int rt05_sunlight_producer(')
+    harness += section(dump, 'static int rt05_sunlight_producer(', 'static void rt03_lighting_draw(')
     harness += section(dump, 'static int rt03_gbuffer(', 'int vk_dump_rt05_class_mask_ready(')
     harness += section(dump, 'int vk_rt05_class_write(', '    if (rt03_light.valid && !rt03_light.invalid)') + '}\n'
     harness += '#define rt03_lighting_draw(...) ((void)0)\n'
+    harness += r'''
+#define vk_rt07_scene_binding() ((VkDescriptorBufferInfo){(VkBuffer)(uintptr_t)7,0,VK_RT07_STORAGE_BYTES})
+#define vk_exec_barrier(...) ((void)0)
+#undef vkCmdPipelineBarrier2
+#undef vkCmdCopyImageToBuffer
+#define vkCmdPipelineBarrier2(...) ((void)0)
+#define vkCmdCopyImageToBuffer(cb, src, layout, buf, n, copy) fake_depth_copy(*(copy))
+'''
+    harness += section(dump, 'static void rt07_copy_resolved_depth(', 'void vk_dump_pass_end(')
+    harness += '#undef vkCmdCopyImageToBuffer\n#undef vk_exec_barrier\n'
     harness += section(dump, 'void vk_dump_draw(', '    if (vk_rt03_timing) goto out;') + 'out: (void)pass_draws; return;}\n'
     harness += '#undef rt03_lighting_draw\n'
     harness += '''
@@ -140,13 +183,233 @@ static int resolve_sub(const tex_t *t, Sub *s) {
 #define vkCmdClearAttachments(...) (++writes)
 '''
     harness += section(replay, 'static void clear_attachment(', '// ---- the op loop')
-    harness += section(transfer, 'static void copy_buffer_image(', '// ---- buffer to buffer')
+    harness += section(transfer, 'static void copy_buffer_image(', '// Lookahead can prove a rejection')
+    harness += section(transfer, 'static void copy_t2t(', '// ---- buffer to buffer')
+    harness += section(transfer, 'static int clear_tex_admitted(', 'int vk_exec_texture_clear_may_record(')
     harness += section(transfer, 'static void clear_tex(', 'void vk_exec_op_xfer(')
     return harness + r'''
 #pragma clang diagnostic pop
 static VkExecTarget scene_color(VkImage image) {
     return (VkExecTarget){.image=image,.format=VK_FORMAT_B10G11R11_UFLOAT_PACK32,.width=1600,.height=896,
                           .samples=1,.layers=1,.aspect=VK_IMAGE_ASPECT_COLOR_BIT,.view_type=VK_IMAGE_VIEW_TYPE_2D};
+}
+
+static void local_receiver_depth(void) {
+    static VkExec ex;
+    VkTexImage device = {.image=(VkImage)(uintptr_t)4,.addr=4096,.usage=VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+    ids = (VkTexImage){.image=(VkImage)(uintptr_t)2,.addr=8192,.levels=1};
+    unrelated.image = (VkImage)(uintptr_t)3;
+    ex = (VkExec){.fence=41,.pass_ncolor=8,.pass_w=800,.pass_h=448,.pass_layers=1};
+    ex.color[7] = (VkExecTarget){.image=ids.image,.format=VK_FORMAT_R32_SFLOAT,.width=800,.height=448,
+                                 .layers=1,.samples=1,.view_type=VK_IMAGE_VIEW_TYPE_2D};
+    ex.depth = ex.color[7];
+    ex.depth.image = device.image;
+    ex.depth.img = &device;
+    ex.depth.format = ex.pass_depth = VK_FORMAT_D16_UNORM;
+    rt03_frame.fence = ex.fence;
+    vk_rt07_local = 1;
+    rt07_points.depth = VK_NULL_HANDLE;
+    VkPipeState resolve = {.vs=(const GfxShader*)(uintptr_t)0x520408517a4cccc6ull,
+                           .fs=(const GfxShader*)(uintptr_t)0x9e3096252731437bull,
+                           .prim=NVN_DRAW_PRIMITIVE_TRIANGLES,.samples=1,
+                           .poly={.mode=NVN_POLYGON_MODE_FILL,.cull=NVN_FACE_BACK,.front=NVN_FRONT_FACE_CCW},
+                           .color={.alpha_func=NVN_ALPHA_FUNC_ALWAYS},
+                           .ds={.dt=1,.dw=1,.df=NVN_DEPTH_FUNC_ALWAYS}};
+    VkViewport viewport = {0,448,800,-448,0,1};
+    test_scissor = (VkRect2D){{0,0},{800,448}};
+    p_draw_idx quad = {.count=6,.itype=NVN_INDEX_TYPE_UNSIGNED_BYTE,.instances=350};
+    VkPipeState half = resolve;
+    half.vs = (const GfxShader*)(uintptr_t)0xe5b7b53fff4c5a9bull;
+    half.fs = (const GfxShader*)(uintptr_t)0xab5dc86e95207e85ull;
+    VkBuffer tile_buffer = (VkBuffer)(uintptr_t)5;
+    resolve_tiles = (VkDescriptorBufferInfo){tile_buffer, 896, 350 * 16};
+    ex.ssbo[NVN_SHADER_STAGE_VERTEX][0].addr = 896;
+    rt07_depth_draw(&ex, &half, viewport, &quad);
+    assert(rt07_points.tiles.buffer == tile_buffer && rt07_points.tile_depth == ids.image);
+    VkPipeState empty_half = half;
+    empty_half.poly.cull = NVN_FACE_FRONT_AND_BACK;
+    rt07_depth_draw(&ex, &empty_half, viewport, &quad);
+    assert(rt07_points.tile_depth == ids.image);
+    empty_half.poly.cull = NVN_FACE_BACK;
+    empty_half.ds.df = NVN_DEPTH_FUNC_NEVER;
+    rt07_depth_draw(&ex, &empty_half, viewport, &quad);
+    assert(rt07_points.tile_depth == ids.image);
+    empty_half = half;
+    empty_half.chmask.mask = UINT32_MAX;
+    empty_half.ds.dw = 0;
+    rt07_depth_draw(&ex, &empty_half, viewport, &quad);
+    assert(rt07_points.tile_depth == ids.image);
+    rt07_points.no_color_depth_draws = 0;
+    resolve_tiles = (VkDescriptorBufferInfo){tile_buffer, 448, 448 + 350 * 16};
+    ex.ssbo[NVN_SHADER_STAGE_VERTEX][0].addr = 448;
+    ex.ubo[NVN_SHADER_STAGE_VERTEX][0].addr = 1024;
+    ex.ubo[NVN_SHADER_STAGE_FRAGMENT][0].addr = 2048;
+    const uint32_t grid[] = {25,14};
+    memcpy(resolve_vs + 146 * 4 + 2, grid, sizeof grid);
+    resolve_vs[147 * 4] = resolve_vs[147 * 4 + 1] = 1;
+    rt03_frame.c4[14 * 4] = resolve_fs[6 * 4] = 1;
+    rt03_frame.c4[14 * 4 + 1] = resolve_fs[6 * 4 + 1] = 25000;
+    resolve_fs[6 * 4 + 2] = 24999;
+    ex.depth.format = ex.pass_depth = VK_FORMAT_D32_SFLOAT;
+    ex.pass_ncolor = 1;
+    ex.color[0] = ex.color[7];
+    rt07_points.depth = ids.image;
+    bound = &ids;
+    rt07_depth_draw(&ex, &resolve, viewport, &quad);
+    assert(rt07_points.resolved_depth == device.image && !rt07_points.depth_copied);
+    rt07_depth_draw(&ex, &resolve, viewport, &quad);
+    pass_draws = 2;
+    rt07_copy_resolved_depth(&ex);
+    assert(!depth_copies && !rt07_points.depth_copied);
+    rt07_depth_draw(&ex, &resolve, viewport, &quad);
+    VkPipeState culled_resolve = resolve;
+    culled_resolve.poly.cull = NVN_FACE_FRONT_AND_BACK;
+    rt07_depth_draw(&ex, &culled_resolve, viewport, &quad);
+    assert(rt07_points.resolved_depth == device.image && rt07_points.copy_pending);
+    VkPipeState no_write_resolve = resolve;
+    no_write_resolve.chmask.mask = UINT32_MAX;
+    no_write_resolve.ds.dw = 0;
+    rt07_depth_draw(&ex, &no_write_resolve, viewport, &quad);
+    assert(rt07_points.resolved_depth == device.image && rt07_points.copy_pending);
+    VkPipeState green_only = {.fs=(const GfxShader*)(uintptr_t)0x7da836ffc48198f6ull,
+                              .prim=NVN_DRAW_PRIMITIVE_TRIANGLES,
+                              .chmask={.mask=VK_COLOR_COMPONENT_G_BIT}};
+    rt07_depth_draw(&ex, &green_only, viewport, &quad);
+    assert(rt07_points.resolved_depth == device.image && rt07_points.copy_pending);
+    pass_draws += 2;
+    rt07_copy_resolved_depth(&ex);
+    assert(depth_copies == 1 && rt07_points.depth_copied && ex.recorded == 3 && pass_draws == 4);
+    rt07_points.no_color_depth_draws = 0;
+    assert(rt07_points.resolved_address == device.addr && rt07_points.linear_address == ids.addr);
+    rt07_copy_resolved_depth(&ex);
+    assert(depth_copies == 1);
+    rt07_depth_draw(&ex, &culled_resolve, viewport, &quad);
+    assert(rt07_points.resolved_depth == device.image && rt07_points.depth_copied);
+    VkPipeState failed_depth_resolve = resolve;
+    failed_depth_resolve.ds.df = NVN_DEPTH_FUNC_NEVER;
+    rt07_depth_draw(&ex, &failed_depth_resolve, viewport, &quad);
+    assert(rt07_points.resolved_depth == device.image && rt07_points.depth_copied);
+    rt07_depth_draw(&ex, &no_write_resolve, viewport, &quad);
+    assert(rt07_points.resolved_depth == device.image && rt07_points.depth_copied);
+    no_write_resolve.ds.dt = 0;
+    no_write_resolve.ds.dw = 1;
+    rt07_depth_draw(&ex, &no_write_resolve, viewport, &quad);
+    assert(rt07_points.resolved_depth == device.image && rt07_points.depth_copied);
+#define REJECT_RESOLVE(change) do { \
+    VkPipeState invalid = resolve; change; \
+    rt07_depth_draw(&ex, &invalid, viewport, &quad); \
+    assert(!rt07_points.resolved_depth); \
+    rt07_depth_draw(&ex, &resolve, viewport, &quad); \
+    assert(rt07_points.resolved_depth == device.image); \
+} while (0)
+    VkPipeState discarded_resolve = resolve;
+    discarded_resolve.raster_discard = 1;
+    rt07_depth_draw(&ex, &discarded_resolve, viewport, &quad);
+    assert(rt07_points.resolved_depth == device.image && rt07_points.depth_copied);
+    rt07_points.resolved_depth = VK_NULL_HANDLE;
+    rt07_depth_draw(&ex, &discarded_resolve, viewport, &quad);
+    assert(!rt07_points.resolved_depth && !rt07_points.copy_pending);
+    rt07_depth_draw(&ex, &resolve, viewport, &quad);
+    REJECT_RESOLVE(invalid.ds.df=NVN_DEPTH_FUNC_EQUAL);
+    REJECT_RESOLVE(invalid.ds.st=1);
+    REJECT_RESOLVE(invalid.poly.cull=NVN_FACE_FRONT);
+#undef REJECT_RESOLVE
+    resolve_tiles.buffer = VK_NULL_HANDLE;
+    rt07_depth_draw(&ex, &resolve, viewport, &quad);
+    assert(!rt07_points.resolved_depth);
+    resolve_tiles.buffer = tile_buffer;
+    resolve_tiles.offset++;
+    rt07_depth_draw(&ex, &resolve, viewport, &quad);
+    assert(!rt07_points.resolved_depth);
+    resolve_tiles.offset--;
+    resolve_tiles.range--;
+    rt07_depth_draw(&ex, &resolve, viewport, &quad);
+    assert(!rt07_points.resolved_depth);
+    resolve_tiles.range++;
+    ex.ubo[NVN_SHADER_STAGE_VERTEX][0].addr = 0;
+    rt07_depth_draw(&ex, &resolve, viewport, &quad);
+    assert(!rt07_points.resolved_depth);
+    ex.ubo[NVN_SHADER_STAGE_VERTEX][0].addr = 1024;
+    resolve_vs[147 * 4] = .5f;
+    rt07_depth_draw(&ex, &resolve, viewport, &quad);
+    assert(!rt07_points.resolved_depth);
+    resolve_vs[147 * 4] = 1;
+    rt07_points.tile_fence--;
+    rt07_depth_draw(&ex, &resolve, viewport, &quad);
+    assert(!rt07_points.resolved_depth);
+    rt07_points.tile_fence++;
+    ex.ubo[NVN_SHADER_STAGE_FRAGMENT][0].addr = 0;
+    rt07_depth_draw(&ex, &resolve, viewport, &quad);
+    assert(!rt07_points.resolved_depth);
+    ex.ubo[NVN_SHADER_STAGE_FRAGMENT][0].addr = 2048;
+    resolve_fs[6 * 4 + 2] = 20000;
+    rt07_depth_draw(&ex, &resolve, viewport, &quad);
+    assert(!rt07_points.resolved_depth);
+    resolve_fs[6 * 4 + 2] = 24999;
+    rt07_depth_draw(&ex, &resolve, viewport, NULL);
+    assert(!rt07_points.resolved_depth);
+    bound = &unrelated;
+    rt07_depth_draw(&ex, &resolve, viewport, &quad);
+    assert(!rt07_points.resolved_depth);
+    bound = &ids;
+    rt07_depth_draw(&ex, &resolve, viewport, &quad);
+    vk_dump_lighting_image_write(&ex, &unrelated, 0, 0);
+    assert(rt07_points.resolved_depth == device.image);
+    vk_dump_lighting_image_write(&ex, &device, 0, 0);
+    assert(rt07_points.depth && !rt07_points.resolved_depth);
+    rt07_depth_draw(&ex, &resolve, viewport, &quad);
+    VkPipeState unknown = {.ds={.dt=1,.dw=1},.raster_discard=1};
+    rt07_depth_draw(&ex, &unknown, viewport, &quad);
+    assert(rt07_points.resolved_depth == device.image);
+    unknown.raster_discard = 0;
+    unknown.prim = NVN_DRAW_PRIMITIVE_TRIANGLES;
+    unknown.ds.df = NVN_DEPTH_FUNC_ALWAYS;
+    unknown.poly.cull = NVN_FACE_FRONT_AND_BACK;
+    rt07_depth_draw(&ex, &unknown, viewport, &quad);
+    assert(rt07_points.resolved_depth == device.image);
+    unknown.poly.cull = NVN_FACE_NONE;
+    unknown.ds.df = NVN_DEPTH_FUNC_NEVER;
+    rt07_depth_draw(&ex, &unknown, viewport, &quad);
+    assert(rt07_points.resolved_depth == device.image);
+    unknown.ds.df = NVN_DEPTH_FUNC_ALWAYS;
+    unknown.prim = NVN_DRAW_PRIMITIVE_LINES;
+    unknown.poly.cull = NVN_FACE_FRONT_AND_BACK;
+    rt07_depth_draw(&ex, &unknown, viewport, &quad);
+    assert(rt07_points.depth && !rt07_points.resolved_depth);
+    rt07_depth_draw(&ex, &resolve, viewport, &quad);
+    vk_dump_lighting_image_write(&ex, &ids, 0, 0);
+    assert(!rt07_points.depth && !rt07_points.resolved_depth);
+    rt07_points.depth = ids.image;
+    rt07_depth_draw(&ex, &resolve, viewport, &quad);
+    assert(rt07_points.resolved_depth == device.image);
+    rt07_depth_draw(&ex, &green_only, viewport, &quad);
+    assert(rt07_points.depth == ids.image && rt07_points.resolved_depth == device.image);
+    // The same mutable image viewed as RG16F can store green, but has no blue channel.
+    ex.color[0].format = VK_FORMAT_R16G16_SFLOAT;
+    VkPipeState blue_only = green_only;
+    blue_only.chmask.mask = VK_COLOR_COMPONENT_B_BIT;
+    rt07_depth_draw(&ex, &blue_only, viewport, &quad);
+    assert(rt07_points.depth == ids.image && rt07_points.resolved_depth == device.image);
+    rt07_depth_draw(&ex, &green_only, viewport, &quad);
+    assert(!rt07_points.depth && !rt07_points.resolved_depth);
+    ex.color[0].format = VK_FORMAT_R32_SFLOAT;
+    rt07_points.depth = ids.image;
+    rt07_depth_draw(&ex, &resolve, viewport, &quad);
+    assert(rt07_points.resolved_depth == device.image);
+    VkPipeState other = green_only;
+    other.chmask.mask = VK_COLOR_COMPONENT_R_BIT;
+    other.poly.cull = NVN_FACE_FRONT_AND_BACK;
+    rt07_depth_draw(&ex, &other, viewport, &quad);
+    assert(rt07_points.depth && rt07_points.resolved_depth == device.image);
+    other.poly.cull = NVN_FACE_NONE;
+    other.ds = (ds_st){.dt=1,.df=NVN_DEPTH_FUNC_NEVER};
+    rt07_depth_draw(&ex, &other, viewport, &quad);
+    assert(rt07_points.depth && rt07_points.resolved_depth == device.image);
+    ex.pass_depth = VK_FORMAT_UNDEFINED;
+    rt07_depth_draw(&ex, &other, viewport, &quad);
+    assert(!rt07_points.depth && !rt07_points.resolved_depth);
+    test_scissor = (VkRect2D){{0,0},{1600,896}};
+    vk_rt07_local = 0;
 }
 
 static void pre_filter_depth_writes(void) {
@@ -281,7 +544,7 @@ static void pending_filter_writes(void) {
         }
         ex.color[0] = (VkExecTarget){.img=&ids,.image=ids.image,.width=1600,.height=896,.layers=1};
         switch (op) {
-        case UNRELATED: vk_dump_rt05_image_write(&ex,&unrelated); break;
+        case UNRELATED: vk_dump_lighting_image_write(&ex,&unrelated, 0, 0); break;
         case READ_DEPTH: copy_buffer_image(&ex,&(p_copy_b2t){.tex=&tex},0); break;
         case RGB_BEFORE_FILTER: case RGB_AFTER_FILTER: case ALPHA_BEFORE_FILTER:
             rt05_draw_writes(&ex,&(VkPipeState){.chmask={.mask=op == ALPHA_BEFORE_FILTER ? 8 : 4}},0,(VkViewport){0},0);
@@ -434,12 +697,12 @@ def composite_case():
     """Record the real indexed command ordering with controlled descriptors and index backing."""
     dump = (ROOT / 'runtime/vk_dump.c').read_text(encoding='utf-8')
     draw = (ROOT / 'runtime/vk_exec_draw.c').read_text(encoding='utf-8')
-    select = dump[dump.index('static int rt03_clamped_sampler('):dump.index('void vk_dump_draw(')]
+    select = dump[dump.index('static int rt03_clamped_sampler('):dump.index('static void rt07_dump_proxy(')]
     select = select[:select.index('int vk_rt03_sun_pending(')] + select[select.index('VkImageView vk_rt03_sun_view('):]
     start = dump.index('static const VkTexImage *rt03_texture_input(')
     inputs = dump[start:dump.index('static int rt03_sun_contract(', start)]
-    start = draw.index('static int resolve_draw_indices(')
-    emit = draw[start:draw.index('// DrawElementsIndirect:')]
+    start = draw.index('int vk_exec_resolve_draw_indices(')
+    emit = draw[start:draw.index('int vk_exec_resolve_indirect(')]
     status = draw[draw.index('enum { DRAW_READY'):draw.index('static int prepare_draw(')]
     ray = (ROOT / 'runtime/vk_ray_probe.c').read_text(encoding='utf-8')
     coverage = ray[ray.index('int vk_sun_composite_ready('):ray.index('VkImage vk_sun_debug_image(')]
@@ -763,7 +1026,7 @@ static void composite(void) {
 def capture_pipeline_case():
     draw = (ROOT / 'runtime/vk_exec_draw.c').read_text(encoding='utf-8')
     start = draw.index('    if (vk_rt03_timing && capture_vs != raster_vs)')
-    branch = draw[start:draw.index('    int coverage_variant', start)]
+    branch = draw[start:draw.index('    int rt07_point = 0;', start)]
     return r"""
 static unsigned requests;
 static VkPipeline completed;
@@ -858,6 +1121,7 @@ int main(void) {
     class_clear();
     coverage_warm();
     initial_sunlight();
+    local_receiver_depth();
     pre_filter_depth_writes();
     post_filter_writes();
     pending_filter_writes();
