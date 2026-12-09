@@ -12,9 +12,9 @@ enum {
     SPV_XFB_CAPABILITY = 53,
 };
 
-static uint32_t *scene_xfb_spirv(const uint32_t *words, size_t count, size_t *patched_count, int with_uv) {
+static uint32_t *scene_xfb_spirv(const uint32_t *words, size_t count, size_t *patched_count, unsigned varying_count) {
     *patched_count = 0;
-    if (count < 7 || count > SIZE_MAX / sizeof *words - 30 || words[0] != 0x07230203 ||
+    if (count < 7 || count > SIZE_MAX / sizeof *words - 54 || words[0] != 0x07230203 ||
         words[5] != (2u << 16 | SPV_CAPABILITY))
         return NULL;
 
@@ -93,38 +93,49 @@ static uint32_t *scene_xfb_spirv(const uint32_t *words, size_t count, size_t *pa
 
     const uint32_t capability[] = {2u << 16 | SPV_CAPABILITY, SPV_XFB_CAPABILITY};
     const uint32_t mode[] = {3u << 16 | SPV_EXECUTION_MODE, words[entry + 2], SPV_XFB_MODE};
-    uint32_t uv = 0;
-    if (with_uv) {
-        uint32_t uv_pointer = 0;
+    uint32_t varyings[3] = {0};
+    if (varying_count) {
+        uint32_t vector_pointer = 0;
         for (size_t i = position; i < count; i += words[i] >> 16) {
             const uint32_t *op = words + i;
             if (op[0] == (4u << 16 | SPV_TYPE_POINTER) && op[2] == SPV_OUTPUT && op[3] == position_type)
-                uv_pointer = op[1];
-            if (!uv_pointer || op[0] != (4u << 16 | SPV_VARIABLE) || op[1] != uv_pointer || op[3] != SPV_OUTPUT)
+                vector_pointer = op[1];
+            if (!vector_pointer || op[0] != (4u << 16 | SPV_VARIABLE) ||
+                op[1] != vector_pointer || op[3] != SPV_OUTPUT)
                 continue;
             for (size_t j = entry_end; j < count; j += words[j] >> 16) {
                 if (words[j] != (4u << 16 | SPV_DECORATE) || words[j + 1] != op[2] ||
-                    words[j + 2] != SPV_LOCATION || words[j + 3] != 0)
+                    words[j + 2] != SPV_LOCATION || words[j + 3] >= varying_count)
                     continue;
-                if (uv) return NULL;
-                uv = op[2];
+                uint32_t location = words[j + 3];
+                if (varyings[location]) return NULL;
+                varyings[location] = op[2];
             }
         }
-        size_t i = interface_start;
-        while (i < entry_end && words[i] != uv) ++i;
-        if (!uv || i == entry_end) return NULL;
+        for (unsigned location = 0; location < varying_count; ++location) {
+            size_t i = interface_start;
+            while (i < entry_end && words[i] != varyings[location]) ++i;
+            if (!varyings[location] || i == entry_end) return NULL;
+        }
     }
 
-    const uint32_t stride = with_uv ? 32 : 16;
-    const uint32_t annotations[] = {
+    const uint32_t stride = 16 * (1 + varying_count);
+    uint32_t annotations[13 + 12 * 3] = {
         4u << 16 | SPV_DECORATE, output, SPV_XFB_BUFFER, 0,
         4u << 16 | SPV_DECORATE, output, SPV_XFB_STRIDE, stride,
         5u << 16 | SPV_MEMBER_DECORATE, position_struct, 0, SPV_OFFSET, 0,
-        4u << 16 | SPV_DECORATE, uv, SPV_XFB_BUFFER, 0,
-        4u << 16 | SPV_DECORATE, uv, SPV_XFB_STRIDE, stride,
-        4u << 16 | SPV_DECORATE, uv, SPV_OFFSET, 16,
     };
-    const size_t annotation_words = with_uv ? 25 : 13;
+    size_t annotation_words = 13;
+    for (unsigned location = 0; location < varying_count; ++location) {
+        const uint32_t varying = varyings[location];
+        const uint32_t extra[] = {
+            4u << 16 | SPV_DECORATE, varying, SPV_XFB_BUFFER, 0,
+            4u << 16 | SPV_DECORATE, varying, SPV_XFB_STRIDE, stride,
+            4u << 16 | SPV_DECORATE, varying, SPV_OFFSET, 16 * (1 + location),
+        };
+        memcpy(annotations + annotation_words, extra, sizeof extra);
+        annotation_words += sizeof extra / sizeof *extra;
+    }
     uint32_t *result = malloc((count + 5 + annotation_words) * sizeof *words);
     if (!result) return NULL;
     memcpy(result, words, 5 * sizeof *words);
@@ -144,4 +155,8 @@ uint32_t *vk_scene_xfb_spirv(const uint32_t *words, size_t count, size_t *patche
 
 uint32_t *vk_scene_xfb_spirv_uv(const uint32_t *words, size_t count, size_t *patched_count) {
     return scene_xfb_spirv(words, count, patched_count, 1);
+}
+
+uint32_t *vk_scene_xfb_spirv_material(const uint32_t *words, size_t count, size_t *patched_count) {
+    return scene_xfb_spirv(words, count, patched_count, 3);
 }

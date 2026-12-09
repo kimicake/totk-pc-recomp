@@ -308,7 +308,8 @@ static uint32_t *do_patch(const uint32_t *source, size_t words, unsigned binding
     harness += section('static int rt05_sunlight_target(', 'static int rt07_proxy_buffer(')
     harness += section('static int rt07_point_parameters(', 'static int rt07_depth_quad(')
     # Use the RT07 proof retirement branch without linking the unrelated sun filter.
-    harness += '#define vk_dump_geometry_active() 1\nint vk_rt07_local = 1;\n'
+    harness += '#define vk_dump_geometry_active() 1\nint vk_rt07_local = 1, vk_rt08_reflections;\n'
+    harness += 'static void rt08_image_write(VkImage image) { (void)image; }\n'
     harness += section('void vk_dump_lighting_image_write(', '    rt05_filter_write(ex, image->image, 1, 1);') + '}\n'
     harness += r"""
 static void draw_point(VkExec *ex, const VkPipeState *state, unsigned frame, float x, float y, int selected) {

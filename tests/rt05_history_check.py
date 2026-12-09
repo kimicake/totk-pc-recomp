@@ -107,6 +107,7 @@ static int fixture_sampler(samp_par *s) {
     harness += section(dump, 'static int nvn_stage(', 'static const char *decl_type(')
     harness += section(dump, 'static struct {\n    const VkTexImage *device, *linear;', 'static const VkTexImage *rt03_texture_input')
     harness += section(dump, 'static int rt03_scene_view(', 'int vk_rt05_coverage_warm(')
+    harness += section(dump, 'static int rt08_class_zero(', 'int vk_rt08_reflection_bound(')
     harness += section(dump, 'int vk_rt05_scene_mask_pending(', 'static int rt03_gbuffer(')
     harness += section(dump, '#define RT05_COMPOSITE_FS', 'static size_t rt05_coverage_spirv(')
     harness += section(dump, 'int vk_rt03_sun_pending(', 'VkImageView vk_rt03_sun_view(')
@@ -115,8 +116,15 @@ static int fixture_sampler(samp_par *s) {
     harness += section(dump, 'static int rt07_depth_quad(', 'static int rt05_sunlight_producer(')
     harness += section(dump, 'static int rt05_sunlight_producer(', 'static void rt03_lighting_draw(')
     harness += section(dump, 'static int rt03_gbuffer(', 'int vk_dump_rt05_class_mask_ready(')
-    harness += section(dump, 'int vk_rt05_class_write(', '    if (rt03_light.valid && !rt03_light.invalid)') + '}\n'
-    harness += '#define rt03_lighting_draw(...) ((void)0)\n'
+    harness += '''
+static struct { const VkTexImage *classes, *normals; VkImage guides[5]; int invalid; } rt08_light;
+#define rt08_image_view(...) 0
+#define vk_rt08_pixel_binding() ((VkDescriptorBufferInfo){0})
+'''
+    harness += section(dump, 'static void rt08_image_write(VkImage image) {', 'static int rt08_image_view(')
+    harness += section(dump, 'int vk_rt05_class_write(', 'static struct {\n    VkRt08Lighting data;')
+    harness += section(dump, 'static void rt03_lighting_end(', '    if (rt03_light.valid && !rt03_light.invalid)') + '}\n'
+    harness += '#define rt03_lighting_draw(...) ((void)0)\n#define rt08_lighting_draw(...) ((void)0)\n'
     harness += r'''
 #define vk_rt07_scene_binding() ((VkDescriptorBufferInfo){(VkBuffer)(uintptr_t)7,0,VK_RT07_STORAGE_BYTES})
 #define vk_exec_barrier(...) ((void)0)
@@ -718,7 +726,7 @@ static float cam[148*4], light_class[26*4];
 static int emitted, backed, offset, selected, preparations, backing_is_live, select_mirror, begun, ended;
 static uint64_t pending_index_addr, query_samples;
 static uintptr_t filter_buffer;
-int vk_rt04_capture;
+int vk_rt04_capture, vk_rt08_capture, vk_rt08_trace, vk_rt08_reflections;
 static const VkTexImage *composite_texture_by_id(int id, view_t *view, int *has_view) {
     if (id>=101 && id<=104) {
         if (has_view) *has_view = 0;
@@ -1118,6 +1126,29 @@ static void coverage_warm(void) {
     harness += source[source.index('static SunReprojection sun_reprojection('):source.index('static void sun_reconstruct(')]
     harness += '''
 int main(void) {
+    vk_rt05_shadows = 0;
+    vk_rt08_reflections = 1;
+    VkExec rt08_exec = {0};
+    VkExecTarget rt08_scene = {.image = (VkImage)(uintptr_t)5, .format = VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+                               .width = 1600, .height = 896, .samples = 1, .layers = 1,
+                               .view_type = VK_IMAGE_VIEW_TYPE_2D};
+    assert(rt03_scene_view(&rt08_scene));
+    assert(!rt08_class_zero(&rt08_exec));
+    test_c4[147 * 4 + 2] = .5f;
+    assert(rt08_class_zero(&rt08_exec));
+    test_c11[25 * 4] = 1;
+    assert(!rt08_class_zero(&rt08_exec));
+    test_c4[147 * 4 + 2] = test_c11[25 * 4] = 0;
+    rt08_scene.base_layer = 1;
+    assert(!rt03_scene_view(&rt08_scene));
+    const VkTexImage guide = {.image = (VkImage)(uintptr_t)51}, unrelated = {.image = (VkImage)(uintptr_t)52};
+    rt08_light.guides[0] = guide.image;
+    vk_dump_lighting_image_write(&rt08_exec, &unrelated, 0, 0);
+    assert(!rt08_light.invalid);
+    vk_dump_lighting_image_write(&rt08_exec, &guide, 0, 0);
+    assert(rt08_light.invalid);
+    vk_rt08_reflections = 0;
+    vk_rt05_shadows = 1;
     class_clear();
     coverage_warm();
     initial_sunlight();

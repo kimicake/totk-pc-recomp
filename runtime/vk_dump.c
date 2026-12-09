@@ -52,9 +52,10 @@ static int rt03_capture, rt03_shadows;
 int vk_rt03_ready, vk_rt03_timing, vk_rt03_warm;
 int vk_rt04_capture, vk_rt04_tracking;
 int vk_rt05_shadows, vk_rt05_debug;
-int vk_rt06_ambient, vk_rt07_local;
+int vk_rt06_ambient, vk_rt07_local, vk_rt08_capture, vk_rt08_trace, vk_rt08_reflections;
 static int rt05_burst, rt07_resources_ready;
 #define RT05_FRAMES 16
+#define RT08_TIMING_FRAMES 16
 unsigned vk_rt04_probe_indices;
 static int64_t rt04_times[8];
 static unsigned rt04_steps, rt04_step;
@@ -337,7 +338,10 @@ static const char *copy_region(VkExec *ex, VkImage image, VkFormat vf, VkImageAs
     j->map = info.pMappedData, j->bytes = bytes, j->f = f, j->w = w, j->h = h, j->d = d;
     // A completion job can outlive the replay frame that queued it.
     j->raw_only = vk_rt05_debug && (!strncmp(name, "rt05-", 5) || !strncmp(name, "rt06-", 5));
-    j->raw = j->raw_only || (vk_dump_geometry_active() && d == 1 &&
+    // A compressed material probe needs the original block before the PNG's display mapping.
+    int material_block = vk_rt08_capture && w == 1 && h == 1 && d == 1 &&
+                         vf == VK_FORMAT_R32G32_UINT && strstr(name, "_blocks");
+    j->raw = j->raw_only || material_block || (vk_dump_geometry_active() && d == 1 &&
              (((f->vk == VK_FORMAT_D32_SFLOAT || f->vk == VK_FORMAT_R32_SFLOAT) && w == 1600 && h == 896) ||
               (rt03_shadows && (!strcmp(name, "rt03-raster-light") || !strcmp(name, "rt03-corrected-light") ||
                                !strcmp(name, "rt03-ray-status") || !strcmp(name, "rt03-light-material") ||
@@ -2466,8 +2470,8 @@ static void rt05_export(VkExec *ex, VkImage image, VkFormat format, unsigned w, 
 }
 
 static int rt03_scene_view(const VkExecTarget *target) {
-    // RT05 history keys the scene by image, so every consumer must address the same color subresource.
-    return !vk_rt05_shadows || (target->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+    // Verified consumers key the scene by image and must address the same color subresource.
+    return !(vk_rt05_shadows || vk_rt08_reflections) || (target->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
         target->width == 1600 && target->height == 896 && target->samples == 1 &&
         !target->level && !target->base_layer && target->layers == 1 && !target->is3d && !target->blocks &&
         target->view_type == VK_IMAGE_VIEW_TYPE_2D);
@@ -2566,8 +2570,11 @@ void vk_dump_rt05_class_drawn(const VkExec *ex, const VkPipeState *state, int tr
     }
 }
 
+static void rt08_image_write(VkImage image);
+
 void vk_dump_lighting_image_write(const VkExec *ex, const VkTexImage *image, uint32_t level, uint32_t layer) {
     if (!image || ex->chunked || !vk_dump_geometry_active()) return;
+    if (vk_rt08_reflections) rt08_image_write(image->image);
     if (vk_rt07_local) {
         // The native R32 sampler view and copied D32 receiver both use mip 0 and layer 0.
         if (!rt07_receiver_subresource(image->image, level, layer)) return;
@@ -2592,6 +2599,172 @@ void vk_dump_lighting_image_write(const VkExec *ex, const VkTexImage *image, uin
     }
 }
 
+static struct {
+    VkRt08Lighting data;
+    const VkTexImage *image, *classes, *normals;
+    VkImage guides[5];
+    uint64_t fence, handle, token;
+    int invalid, sampled;
+} rt08_light;
+
+static void rt08_image_write(VkImage image) {
+    if (!image) return;
+    for (unsigned i = 0; i < sizeof rt08_light.guides / sizeof *rt08_light.guides; i++)
+        if (rt08_light.guides[i] == image) rt08_light.invalid = 1;
+}
+
+static int rt08_image_view(const VkExecTarget *target) {
+    const VkTexImage *image = target->img;
+    return image && target->image == image->image && target->view_type == VK_IMAGE_VIEW_TYPE_2D &&
+        !target->level && !target->base_layer && target->layers == 1 && target->samples == 1 &&
+        image->format == VK_FORMAT_R8G8B8A8_UNORM && target->format == image->format &&
+        image->width == VK_RT08_WIDTH && image->height == VK_RT08_HEIGHT &&
+        image->levels == 1 && image->layers == 1 && (image->usage & VK_IMAGE_USAGE_SAMPLED_BIT);
+}
+
+static void rt08_lighting_draw(VkExec *ex, const VkPipeState *state, VkViewport viewport, const p_draw_idx *packet) {
+    uint64_t fs = shader_hash(state->fs);
+    if (fs != 0x7ea5ea0fe00fa2a2ull || !rt03_light.valid || rt03_light.invalid || rt08_light.invalid)
+        return;
+    const uint8_t *light = vk_exec_bound_uniform(ex, GFX_STAGE_FS, 9, 6 * 16, 1);
+    float color[4];
+    if (!light || !rt05_sunlight_producer(ex, state, viewport, packet, fs)) {
+        rt_log("rt08: lighting packet declined, sunlight %d verified quad %d",
+               light != NULL, packet != NULL);
+        rt08_light.invalid = 1;
+        return;
+    }
+    memcpy(color, light + 5 * 16, sizeof color);
+    uint64_t handle = ex->tex[nvn_stage(GFX_STAGE_FS)][9];
+    VkDescriptorImageInfo view;
+    uint32_t swizzle;
+    vk_texture_lock();
+    const VkTexImage *image = vk_exec_bound_sampled_locked(ex, GFX_STAGE_FS, 9, &view, &swizzle);
+    uint64_t slot_token = vk_texture_slot_token(NVN_HANDLE_TEX(handle));
+    int measured_depth = rt05_bound_texture(ex, GFX_STAGE_FS, 7, 1, NULL) == rt03_light.device &&
+                         rt05_bound_texture(ex, GFX_STAGE_FS, 4, 1, NULL) == rt03_light.linear;
+    if (vk_rt08_reflections) {
+        VkRt08Lighting *data = &rt08_light.data;
+        const VkTexImage *normals = rt05_bound_texture(ex, GFX_STAGE_FS, 1, 4, NULL);
+        measured_depth = measured_depth && rt08_light.classes && normals && normals == rt08_light.normals &&
+            vk_exec_bound_sampled_locked(ex, GFX_STAGE_FS, 1, &data->normals, NULL) == normals &&
+            vk_exec_bound_sampled_locked(ex, GFX_STAGE_FS, 7, &data->device_depth, NULL) == rt03_light.device &&
+            vk_exec_bound_sampled_locked(ex, GFX_STAGE_FS, 4, &data->linear_depth, NULL) == rt03_light.linear;
+    }
+    int valid = image && slot_token && !image->gone && image->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+                image->view_type == VK_IMAGE_VIEW_TYPE_CUBE && image->width == 64 && image->height == 64 &&
+                image->levels == 5 && image->layers == 6 && image->samples == 1 &&
+                (swizzle & 0x00ffffffu) == 0x00040302u && view.imageLayout == VK_IMAGE_LAYOUT_GENERAL &&
+                view.sampler && view.sampler == vk_sampler_by_id_locked(NVN_HANDLE_SAMP(handle));
+    if (!valid || !measured_depth)
+        rt_log("rt08: lighting bindings declined, environment %d depth pair %d format %d view %d mapping %#x",
+               valid, measured_depth, image ? image->format : 0,
+               image ? image->view_type : 0, image ? swizzle : 0);
+    valid &= measured_depth;
+    vk_texture_unlock();
+    for (unsigned i = 0; i < 3; ++i) valid &= color[i] >= 0 && color[i] <= 64;
+    if (!valid || (rt08_light.image && (rt08_light.image != image || rt08_light.fence != ex->fence ||
+        rt08_light.token != slot_token || rt08_light.handle != handle ||
+        memcmp(&rt08_light.data.environment, &view, sizeof view) ||
+        memcmp(rt08_light.data.sunlight, color, sizeof color)))) {
+        rt08_light.invalid = 1;
+        return;
+    }
+    rt08_light.data.environment = view;
+    memcpy(rt08_light.data.sunlight, color, sizeof color);
+    rt08_light.image = image;
+    rt08_light.fence = ex->fence;
+    rt08_light.handle = handle;
+    rt08_light.token = slot_token;
+    if (vk_rt08_reflections) {
+        rt08_light.guides[0] = rt08_light.classes->image;
+        rt08_light.guides[1] = rt08_light.normals->image;
+        rt08_light.guides[2] = rt03_light.device->image;
+        rt08_light.guides[3] = rt03_light.linear->image;
+        rt08_light.guides[4] = image->image;
+    }
+}
+
+static const VkRt08Lighting *rt08_lighting_current(VkExec *ex) {
+    if (rt08_light.invalid || !rt08_light.image || rt08_light.fence != ex->fence) return NULL;
+    vk_texture_lock();
+    const VkTexImage *image = rt08_light.image;
+    int slot = NVN_HANDLE_TEX(rt08_light.handle);
+    int valid = !image->gone && image == vk_texture_cached_slot_locked(slot, NULL) &&
+                rt08_light.token == vk_texture_slot_token(slot) &&
+                rt08_light.data.environment.sampler == vk_sampler_by_id_locked(NVN_HANDLE_SAMP(rt08_light.handle));
+    vk_texture_unlock();
+    for (unsigned i = 0; i < ex->pass_ncolor; ++i) valid &= ex->color[i].img != image;
+    if (valid && vk_rt08_reflections) {
+        const VkTexImage *classes = rt08_light.classes;
+        VkImageView view = !classes->gone ? vk_exec_target_view(classes, classes->format,
+            VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0) : VK_NULL_HANDLE;
+        valid = view != VK_NULL_HANDLE && !rt08_light.normals->gone;
+        rt08_light.data.classes = (VkDescriptorImageInfo){rt08_light.data.device_depth.sampler,
+            view, VK_IMAGE_LAYOUT_GENERAL};
+    }
+    return valid ? &rt08_light.data : NULL;
+}
+
+const GfxShader *vk_rt08_reflection_shader(VkExec *ex, const VkPipeState *state,
+                                           const p_draw_idx *packet, VkViewport viewport) {
+    if ((!vk_rt03_warm && (rt08_light.invalid || rt08_light.sampled || rt08_light.fence != ex->fence ||
+         !vk_rt08_pixel_binding().buffer || ex->color[0].image != rt03_frame.scene)) ||
+        shader_hash(state->fs) != RT05_NATIVE_CLASS_ZERO_FS ||
+        shader_hash(state->vs) != 0x51c37e90f6583b56ull || !packet || packet->count != 6 ||
+        packet->instances != 350 || ex->pass_w != VK_RT08_WIDTH || ex->pass_h != VK_RT08_HEIGHT ||
+        !rt03_scene_view(&ex->color[0]) ||
+        ex->depth.format != VK_FORMAT_D16_UNORM || !state->ds.dt || state->ds.dw || state->ds.st ||
+        state->ds.df != NVN_DEPTH_FUNC_EQUAL || !rt05_fullscreen_producer(ex, state, viewport) ||
+        (vk_pipeline_target_wmask(state, 0) & 7) != 7)
+        return NULL;
+
+    static const GfxShader *original, *variant;
+    if (original != state->fs) {
+        original = state->fs;
+        uint64_t source_words;
+        const uint32_t *source = gfx_shader_spirv(original, &source_words);
+        size_t words;
+        uint32_t *patched = vk_rt08_reflection_spirv(source, (size_t)source_words, &words);
+        variant = patched ? gfx_shader_storage_variant(original, patched, words,
+                             VK_RT08_BINDING, GFX_SSBO_RT08_PIXELS, 0) : NULL;
+        free(patched);
+    }
+    return variant;
+}
+
+static int rt08_class_zero(VkExec *ex) {
+    const uint8_t *camera = vk_exec_bound_uniform(ex, GFX_STAGE_VS, 4, 148 * 16, 1);
+    const uint8_t *tiles = vk_exec_bound_uniform(ex, GFX_STAGE_VS, 11, 26 * 16, 1);
+    if (!camera || !tiles) return 0;
+    float offset, material;
+    memcpy(&offset, camera + 147 * 16 + 8, sizeof offset);
+    memcpy(&material, tiles + 25 * 16, sizeof material);
+    return offset == .5f && material == 0;
+}
+
+int vk_rt08_reflection_bound(VkExec *ex) {
+    if (rt08_light.invalid || !vk_rt08_pixel_binding().buffer || !rt08_class_zero(ex)) return 0;
+    const int slots[] = {1, 4, 9};
+    const VkDescriptorImageInfo expected[] = {rt08_light.data.normals, rt08_light.data.linear_depth,
+                                              rt08_light.data.environment};
+    int valid = 1;
+    vk_texture_lock();
+    for (unsigned i = 0; i < sizeof slots / sizeof *slots; i++) {
+        VkDescriptorImageInfo got;
+        const VkTexImage *image = vk_exec_bound_sampled_locked(ex, GFX_STAGE_FS, slots[i], &got, NULL);
+        valid = valid && image && !image->gone && got.imageView == expected[i].imageView &&
+            got.sampler == expected[i].sampler && got.imageLayout == expected[i].imageLayout;
+    }
+    vk_texture_unlock();
+    if (valid) {
+        rt08_light.sampled = 1;
+        rt_log("rt08: native class-zero composite bound the reflection result at world %lld us",
+               (long long)frame_step_world_us());
+    }
+    return valid;
+}
+
 static void rt03_lighting_end(VkExec *ex, int pass) {
     if (vk_rt05_shadows && rt03_frame.classes && rt03_frame.class_fence == ex->fence) {
         for (unsigned i = 0; i < ex->pass_ncolor; i++) {
@@ -2605,6 +2778,10 @@ static void rt03_lighting_end(VkExec *ex, int pass) {
         rt03_frame.scene = ex->color[5].image;
         rt03_frame.device = ex->depth.image;
         rt03_frame.linear = ex->color[7].image;
+        if (vk_rt08_reflections && rt08_image_view(&ex->color[0]) && rt08_image_view(&ex->color[3])) {
+            rt08_light.classes = ex->color[0].img;
+            rt08_light.normals = ex->color[3].img;
+        }
         if (vk_rt05_shadows) {
             const VkExecTarget *ids = &ex->color[0];
             rt03_frame.class_fence = ex->fence;
@@ -2628,12 +2805,15 @@ static void rt03_lighting_end(VkExec *ex, int pass) {
             rt03_frame.depth[0] = rt03_light.device;
             rt03_frame.depth[1] = rt03_light.linear;
             memcpy(rt03_frame.c4, rt03_light.c4, sizeof rt03_frame.c4);
-            if (vk_rt07_local) {
+            if (vk_rt07_local || vk_rt08_trace) {
                 if (ex->nfbl) vk_exec_barrier(ex);
+                const VkRt08Lighting *lighting = vk_rt08_trace ? rt08_lighting_current(ex) : NULL;
+                if (vk_rt08_trace && !lighting) rt_log("rt08: native sunlight or environment binding unverified");
                 vk_scene_capture_sun(ex, rt03_frame.c4, rt03_frame.depth[0], rt03_frame.depth[1],
-                                     ex->color[0].img, VK_NULL_HANDLE, rt03_frame.scene);
-                rt07_points.depth = ex->color[7].format == VK_FORMAT_R32_SFLOAT && rt05_sunlight_target(&ex->color[7]) ?
-                                    ex->color[7].image : VK_NULL_HANDLE;
+                                     ex->color[0].img, VK_NULL_HANDLE, rt03_frame.scene, lighting);
+                if (vk_rt07_local)
+                    rt07_points.depth = ex->color[7].format == VK_FORMAT_R32_SFLOAT && rt05_sunlight_target(&ex->color[7]) ?
+                                        ex->color[7].image : VK_NULL_HANDLE;
             }
         }
     }
@@ -2656,14 +2836,14 @@ static void rt03_lighting_end(VkExec *ex, int pass) {
         }
     }
     memset(&rt03_light, 0, sizeof rt03_light);
-    if (vk_rt07_local) return;
+    if (vk_rt07_local || vk_rt08_trace) return;
     if (rt03_frame.last_filter && !rt03_frame.class_patch_full &&
         ex->color[0].image == rt03_frame.raster && ex->fence == rt03_frame.fence &&
         ex->color[0].img && !ex->color[0].level && !ex->color[0].base_layer && ex->color[0].samples == 1) {
         if (ex->nfbl) vk_exec_barrier(ex);
         VkImageView classes = vk_rt05_shadows ? rt05_class_view(ex) : VK_NULL_HANDLE;
         rt03_frame.shadow = vk_scene_capture_sun(ex, rt03_frame.c4, rt03_frame.depth[0], rt03_frame.depth[1],
-                                                 ex->color[0].img, classes, rt03_frame.scene);
+                                                 ex->color[0].img, classes, rt03_frame.scene, NULL);
         if (rt03_frame.shadow) {
             rt03_frame.class_input = classes ? rt03_frame.classes->image : VK_NULL_HANDLE;
             vk_rt03_ready = 1;
@@ -2933,6 +3113,12 @@ void vk_dump_draw(VkExec *ex, const VkPipeState *s, VkPipeline p, const VkPipeIn
         }
         rt03_lighting_draw(ex, s, viewport, verified_packet);
         if (vk_rt07_local) rt07_depth_draw(ex, s, viewport, verified_packet);
+        if (vk_rt08_trace) rt08_lighting_draw(ex, s, viewport, verified_packet);
+        if (vk_rt08_reflections) {
+            for (unsigned i = 0; i < ex->pass_ncolor; i++)
+                if (vk_pipeline_target_wmask(s, (int)i)) rt08_image_write(ex->color[i].image);
+            if (s->ds.dt && s->ds.dw) rt08_image_write(ex->depth.image);
+        }
     }
     if (vk_rt03_timing) goto out;
     uint64_t th = bindings_hash(ex, info);
@@ -3219,10 +3405,17 @@ void vk_dump_init(int before_guest) {
         const char *debug = cfg_get(vk_rt06_ambient ? "TOTK_RT06_DEBUG" : "TOTK_RT05_DEBUG");
         vk_rt05_debug = debug && !strcmp(debug, "1");
     }
+    const char *material = cfg_get("TOTK_DUMP_RT08");
+    int material_requested = material && *material && !requested && !(dynamic && *dynamic) && !(shadow && *shadow);
     const char *geometry = requested ? burst : dynamic && *dynamic ? dynamic :
-                           shadow && *shadow ? shadow : cfg_get("TOTK_DUMP_RT02");
+                           shadow && *shadow ? shadow : material_requested ? material : cfg_get("TOTK_DUMP_RT02");
     if (geometry && *geometry) {
         int rt04 = requested || (dynamic && *dynamic);
+        vk_rt08_capture = material_requested;
+        const char *trace = material_requested ? cfg_get("TOTK_RT08_TRACE") : NULL;
+        const char *reflections = material_requested ? cfg_get("TOTK_RT08_REFLECTIONS") : NULL;
+        vk_rt08_reflections = reflections && !strcmp(reflections, "1");
+        vk_rt08_trace = vk_rt08_reflections || (trace && !strcmp(trace, "1"));
         rt04_steps = capture_times(geometry, rt04_times, rt04 && !requested ? sizeof rt04_times / sizeof *rt04_times : 1);
         if (!rt04_steps)
             rt_log("rt02 capture: specify 1 to 3600000 world milliseconds");
@@ -3233,10 +3426,11 @@ void vk_dump_init(int before_guest) {
             rt_log("rt02 capture: cannot create a fresh output directory under the executable's build directory");
         else {
             geometry_world_us = rt04_times[0];
-            vk_rt04_capture = rt04;
+            vk_rt04_capture = rt04 || vk_rt08_trace;
             vk_rt04_tracking = rt04_steps > 1;
             if (requested) rt04_steps = RT05_FRAMES;
             int timing = cfg_get("TOTK_RT03_TIMING") && cfg_bool("TOTK_RT03_TIMING");
+            if (vk_rt08_reflections && timing) rt04_steps = RT08_TIMING_FRAMES;
             const char *probe = rt04 && !requested && !timing ? cfg_get("TOTK_RT04_PROBE_INDICES") : NULL;
             if (probe && *probe) {
                 char *end;
@@ -3245,10 +3439,14 @@ void vk_dump_init(int before_guest) {
             }
             rt03_capture = vk_rt04_capture || (shadow && *shadow);
             const char *apply = vk_rt04_capture ? "TOTK_RT04_SHADOWS" : "TOTK_RT03_SHADOWS";
-            rt03_shadows = requested || vk_rt04_probe_indices || (rt03_capture && cfg_get(apply) && cfg_bool(apply));
+            rt03_shadows = requested || vk_rt08_trace || vk_rt04_probe_indices || (rt03_capture && cfg_get(apply) && cfg_bool(apply));
         }
     }
     if ((requested || (dynamic && *dynamic) || (shadow && *shadow)) && !rt03_capture) return;
+    if (material_requested && !geometry_world_us) {
+        vk_rt08_capture = vk_rt08_trace = vk_rt08_reflections = 0;
+        return;
+    }
     const char *e = cfg_get("TOTK_DUMP");
     dump_frame = geometry_world_us ? UINT64_MAX : e && *e ? strtoull(e, NULL, 10) : 0;
     if (!dump_frame) return;
@@ -3260,16 +3458,17 @@ void vk_dump_init(int before_guest) {
         }
         // RT05 and RT06 reserve their caster resources before guest startup.
         uint64_t started = requested ? plat_now_ms() : 0;
+        vk_rt03_timing = 1;
         if (!vk_sun_shadow_prepare() || !vk_scene_capture_allocate(1)) {
             rt_log("rt03: timing run could not reserve the shadow resources");
             vk_sun_shadow_release();
             dump_frame = 0;
             geometry_world_us = 0;
+            vk_rt03_timing = 0;
             return;
         }
         if (requested) rt_log("rt05: shadow resources ready before guest startup in %llu ms",
                               (unsigned long long)(plat_now_ms() - started));
-        vk_rt03_timing = 1;
         return;
     }
     const char *lf = cfg_get("TOTK_DUMP_LOG");
@@ -3311,7 +3510,9 @@ void vk_dump_init(int before_guest) {
         if (bd_size && !(bufs_f = fopen(path, "w"))) bd_size = 0;
     }
     vk_dump_armed = 1;
-    if (geometry_world_us) rt_log("rt02 capture: requested at %lld world ms in %s", (long long)(geometry_world_us / 1000), dir);
+    if (geometry_world_us)
+        rt_log("%s capture: requested at %lld world ms in %s", vk_rt08_capture ? "rt08" : "rt02",
+               (long long)(geometry_world_us / 1000), dir);
     else rt_log("vk_dump: frame %llu goes to %s", (unsigned long long)dump_frame, dir);
 }
 
@@ -3368,7 +3569,7 @@ void vk_dump_present(uint64_t frame) {
     if (vk_rt03_timing) {
         vk_rt03_ready = vk_dump_armed = 0;
         if (vk_rt07_local) rt07_present_points();
-        if ((rt05_burst || vk_rt07_local) && ++rt04_step < rt04_steps) {
+        if ((rt05_burst || vk_rt07_local || vk_rt08_reflections) && ++rt04_step < rt04_steps) {
             // RT04 owns one host-written caster arena. Its last reader must retire before the next scene records.
             if (vk_sync_fence_wait(vk_sync_issued(), UINT64_MAX)) {
                 vk_scene_capture_reset();
@@ -3376,6 +3577,7 @@ void vk_dump_present(uint64_t frame) {
                 dump_frame = frame + 1;
                 rt03_frame = (typeof(rt03_frame)){0};
                 rt03_light = (typeof(rt03_light)){0};
+                if (vk_rt08_reflections) rt08_light = (typeof(rt08_light)){0};
                 vk_dump_armed = 1;
                 return;
             }
@@ -3399,6 +3601,7 @@ void vk_dump_present(uint64_t frame) {
     vk_rt03_ready = 0;
     if (geometry_started == 1) {
         if (rt03_capture) vk_sun_shadow_save_mode(dir);
+        if (vk_rt08_trace) vk_rt08_save_hits(dir);
         vk_scene_capture_finish(dir);
     }
     plat_mutex_lock(&img_lock);

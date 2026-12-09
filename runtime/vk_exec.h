@@ -335,6 +335,8 @@ void vk_dump_geometry_prepare(void);
 int vk_dump_geometry_active(void);
 uint32_t *vk_scene_xfb_spirv(const uint32_t *words, size_t count, size_t *patched_count);
 uint32_t *vk_scene_xfb_spirv_uv(const uint32_t *words, size_t count, size_t *patched_count);
+uint32_t *vk_scene_xfb_spirv_material(const uint32_t *words, size_t count, size_t *patched_count);
+extern int vk_rt08_capture, vk_rt08_trace, vk_rt08_reflections;
 int vk_scene_capture_supported(void);
 int vk_scene_capture_allocate(int sun_shadow);
 const GfxShader *vk_scene_capture_shader(const VkExec *ex, const GfxShader *vs, const GfxShader *fs);
@@ -369,6 +371,25 @@ typedef struct {
     float projection[4], clip_depth[4], world_from_view[3][4], sun[4];
     uint32_t debug;
 } VkSunReceiverParams;
+enum {
+    VK_RT08_MAX_MATERIAL_TRIANGLES = 1024, VK_RT08_WIDTH = 1600, VK_RT08_HEIGHT = 896,
+    VK_RT08_BINDING = 14, VK_RT08_PIXELS = VK_RT08_WIDTH * VK_RT08_HEIGHT
+};
+typedef struct {
+    VkDescriptorImageInfo environment, device_depth, linear_depth, classes, normals;
+    float sunlight[4];
+} VkRt08Lighting;
+typedef struct {
+    VkDescriptorImageInfo base_color, normal, parameters;
+    const VkRt08Lighting *lighting;
+    uint32_t first, count, feedback_first;
+} VkRt08Material;
+void vk_rt08_save_hits(const char *directory);
+uint32_t *vk_rt08_reflection_spirv(const uint32_t *source, size_t words, size_t *written);
+VkDescriptorBufferInfo vk_rt08_pixel_binding(void);
+const GfxShader *vk_rt08_reflection_shader(VkExec *ex, const VkPipeState *state,
+                                           const p_draw_idx *packet, VkViewport viewport);
+int vk_rt08_reflection_bound(VkExec *ex);
 int vk_sun_shadow_prepare(void);
 extern int vk_rt07_local;
 uint32_t *vk_rt07_light_spirv(const uint32_t *source, size_t words, uint16_t binding, size_t *result_words);
@@ -389,7 +410,8 @@ void vk_sun_shadow_save_mode(const char *directory);
 VkImageView vk_sun_shadow_record(VkExec *ex, const VkSunCaster *caster, uint32_t draws, uint32_t triangles,
                                 uint32_t opaque, const VkDescriptorImageInfo *opacity, const VkSunRigid *rigid,
                                 VkBuffer feedback, VkDeviceSize feedback_bytes, const float eye[4], const VkSunReceiverParams *params,
-                                const VkTexImage *device, const VkTexImage *linear, const VkTexImage *light, VkImageView classes, VkImage scene_image);
+                                const VkTexImage *device, const VkTexImage *linear, const VkTexImage *light, VkImageView classes,
+                                VkImage scene_image, const VkRt08Material *hit_material);
 VkImage vk_sun_shadow_image(int status);
 VkImage vk_sun_cutout_image(void);
 VkImage vk_sun_debug_image(void);
@@ -412,7 +434,8 @@ int vk_sun_shadow_reset(void);
 void vk_sun_shadow_release(void);
 void vk_scene_capture_reset(void);
 VkImageView vk_scene_capture_sun(VkExec *ex, const float *c4, const VkTexImage *device,
-                                 const VkTexImage *linear, const VkTexImage *light, VkImageView classes, VkImage scene_image);
+                                 const VkTexImage *linear, const VkTexImage *light, VkImageView classes, VkImage scene_image,
+                                 const VkRt08Lighting *lighting);
 extern int vk_rt03_ready, vk_rt03_timing, vk_rt03_warm;
 extern int vk_rt04_capture, vk_rt04_tracking;
 extern int vk_rt05_shadows, vk_rt05_debug;
@@ -438,6 +461,7 @@ const VkTexImage *vk_exec_bound_sampled_locked(VkExec *ex, int stage, int slot, 
                                                uint32_t *mapping);
 VkDescriptorBufferInfo vk_exec_uniform_descriptor(VkExec *ex, int gfx_stage, int slot, uint64_t bytes);
 VkDescriptorBufferInfo vk_exec_storage_descriptor(VkExec *ex, int gfx_stage, int slot, uint64_t bytes);
+int vk_exec_full_sampled_view_locked(const VkTexImage *image, VkImageView view);
 const uint8_t *vk_exec_bound_uniform(VkExec *ex, int gfx_stage, int slot, uint64_t bytes, int allow_scratch);
 void vk_dump_draw(VkExec *ex, const VkPipeState *s, VkPipeline p, const VkPipeInfo *info, VkViewport viewport,
                   const p_draw_idx *verified_packet, int measured_replacement);

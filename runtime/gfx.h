@@ -93,7 +93,7 @@ const uint32_t *gfx_shader_spirv(const GfxShader *s, uint64_t *words);
 // never freed; its key is the sha256 of both. NULL when the SPIR-V is malformed.
 const GfxShader *gfx_shader_own(const uint32_t *spirv, uint64_t words, const char *res_json);
 const GfxShader *gfx_shader_capture_variant(const GfxShader *source, const uint32_t *spirv, size_t words);
-enum { GFX_SSBO_RT05_COVERAGE = -2, GFX_SSBO_RT07_SCENE = -3 };
+enum { GFX_SSBO_RT05_COVERAGE = -2, GFX_SSBO_RT07_SCENE = -3, GFX_SSBO_RT08_PIXELS = -4 };
 const GfxShader *gfx_shader_storage_variant(const GfxShader *source, const uint32_t *spirv, size_t words,
                                             uint16_t binding, int slot, int writes);
 // vk_hdr.c: with TOTK_HDR=1, replaces a fragment shader's SPIR-V (malloc'd, *words long) by the HDR tonemap when it is

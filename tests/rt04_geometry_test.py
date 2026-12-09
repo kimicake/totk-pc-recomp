@@ -64,7 +64,7 @@ def verify_raster_policy(folder):
 #include <stdint.h>
 enum {VK_FORMAT_D16_UNORM = 1, VK_FORMAT_D32_SFLOAT = 2, NVN_FACE_NONE = 0, NVN_FACE_FRONT_AND_BACK = 3,
       NVN_POLYGON_MODE_FILL = 0, NVN_DEPTH_FUNC_NEVER = 1, NVN_DEPTH_FUNC_LEQUAL = 4,
-      VK_SAMPLE_COUNT_1_BIT = 1};
+      VK_SAMPLE_COUNT_1_BIT = 1, VK_FORMAT_R8G8B8A8_SRGB = 43, VK_FORMAT_R8G8B8A8_UNORM = 37};
 typedef struct {
     int raster_discard;
     struct {int cull, mode;} poly;
@@ -80,11 +80,12 @@ typedef struct {
     int pass_depth, pass_ncolor;
     uint32_t pass_w, pass_h, pass_samples;
     struct {int base_layer;} depth;
+    struct {int format;} color[4];
     VkPipeState pipe;
     VkRect2D scissor;
 } VkExec;
 VkRect2D vk_exec_scissor(const VkExec *ex) {return ex->scissor;}
-static int vk_rt04_capture = 1;
+static int vk_rt04_capture = 1, vk_rt08_capture, vk_rt08_trace, vk_rt08_reflections;
 static struct {int uv_supported;} capture = {1};
 '''
     cases = '''
@@ -131,6 +132,22 @@ int main(void) {
     ex.scissor.extent.width = 800;
     ex.pass_samples = 4;
     if (admitted_shader(&ex, CUTOUT_CASCADE_VS, CUTOUT_CASCADE_FS)) return 11;
+
+    vk_rt04_capture = 0;
+    vk_rt08_capture = 1;
+    ex.pass_depth = VK_FORMAT_D32_SFLOAT;
+    ex.pass_w = 1600;
+    ex.pass_h = 896;
+    ex.scissor.extent.width = 1600;
+    ex.scissor.extent.height = 896;
+    ex.pass_samples = VK_SAMPLE_COUNT_1_BIT;
+    ex.pass_ncolor = 4;
+    ex.color[1].format = VK_FORMAT_R8G8B8A8_SRGB;
+    ex.color[3].format = VK_FORMAT_R8G8B8A8_UNORM;
+    if (!admitted_shader(&ex, SKINNED_CAMERA_VS, 0xd943a4f396b5e2f2ull)) return 12;
+    if (admitted_shader(&ex, RIGID_VS, 0xd943a4f396b5e2f2ull)) return 13;
+    ex.color[1].format = VK_FORMAT_R8G8B8A8_UNORM;
+    if (admitted_shader(&ex, SKINNED_CAMERA_VS, 0xd943a4f396b5e2f2ull)) return 14;
     return 0;
 }
 '''
@@ -148,7 +165,7 @@ def verify_current_bindings(folder):
     joints_end = source.index('// Camera and cascade', joints_begin)
     binding = (ROOT / 'runtime' / 'vk_exec_draw.c').read_text()
     view_begin = binding.index('static int view_belongs_to_image(')
-    view_end = binding.index('const VkTexImage *vk_exec_bound_sampled_locked(', view_begin)
+    view_end = binding.index('int vk_exec_full_sampled_view_locked(', view_begin)
     fixture = '''
 #include <stdint.h>
 typedef uint64_t VkImageView;

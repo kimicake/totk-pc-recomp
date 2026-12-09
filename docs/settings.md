@@ -95,6 +95,10 @@ replay setup. Set `TOTK_RT06_DEBUG=1` to export the raw and reconstructed signal
 RT07 uses `TOTK_DUMP_RT07=<world milliseconds>` to request an experimental local-shadow burst
 for the verified warm point-light family. See the [RT07 stage](ray-tracing/stages/RT07-local-lighting.md).
 
+`TOTK_DUMP_RT08=<world milliseconds>` captures material varyings and the bound inputs of eligible opaque draws.
+Set TOTK_RT08_TRACE=1 to evaluate supported hits in that capture, or TOTK_RT08_REFLECTIONS=1 to trace opaque reflections.
+See [RT08 material diagnostics](ray-tracing/stages/RT08-reflections.md#material-diagnostics).
+
 
 ## Automated tests and test hooks
 

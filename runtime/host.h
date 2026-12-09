@@ -429,6 +429,7 @@ int probe_discord(void);                                   // discord_rpc.c
 int probe_loader(void), probe_kernel(void), probe_ipc(void), probe_services(void), probe_fs(void);
 int probe_gfx_abi(void);                                   // gfx_abi_probe.c
 int probe_ray_scene(void);
+int probe_rt08_hit(void);
 int vk_scene_output_path(const char *requested, char *output, size_t cap, int directory);
 int probe_ray_query(void);                                // vk_ray_probe.c
 int probe_vkdevice(void);                                 // vk_device.c

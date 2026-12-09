@@ -1,0 +1,47 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 32) in;
+#include "rt08_sampling.glsl"
+#include "rt08_surface.glsl"
+
+#include "rt08_screen.glsl"
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= work.count || work.count > work.candidates.length()) return;
+    uint candidate = work.candidates[index];
+    uint i = candidate & 0xffffffu;
+    uint mask = candidate >> 24;
+    if (i >= pixels.length()) return;
+    bool diagnostic = (pc.mesh.w & NO_DIAGNOSTICS) == 0u && i < output_data.status.length();
+    ivec2 screen = ivec2(i % uint(SIZE.x), i / uint(SIZE.x));
+    vec3 p, n;
+    float roughness;
+    if (!receiver(screen, p, n, roughness)) return;
+    vec3 r = reflect(normalize(p), n);
+    vec3 origin = p + n * .025;
+    float pixel_angle = 2.0 / min(pc.projection.x * float(SIZE.x), pc.projection.y * float(SIZE.y));
+    vec3 color = vec3(0);
+    float distance = 0;
+    uint hit_count = 0, reason = 6;
+    uint samples = roughness == 0 ? 1 : 4;
+    for (uint j = 0; j < samples; ++j) {
+        if ((mask & (1u << j)) == 0) continue;
+        vec3 d = reflection_sample(r, roughness, j);
+        Hit hit = trace_hit(origin, d, MAX_DISTANCE, pixel_angle, false);
+        reason = hit.status.x;
+        if (reason != 0) continue;
+        color += hit.radiance_distance.rgb;
+        distance += hit.radiance_distance.w;
+        ++hit_count;
+    }
+    if (hit_count == 0) {
+        if (diagnostic) output_data.status[i].x = reason;
+        return;
+    }
+    pixels[i] = vec4(color / float(hit_count), float(hit_count) / float(samples));
+    atomicAdd(work.covered_pixels, 1);
+    if (diagnostic) output_data.status[i] = uvec4(0, 1, floatBitsToUint(distance / float(hit_count)), hit_count);
+}

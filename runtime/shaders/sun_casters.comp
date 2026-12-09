@@ -6,7 +6,7 @@ struct Caster {
     mat4 clip_from_world_rows;
     mat4 posed_clip_to_eye_rows;
     uvec4 range;   // first output triangle, output capacity, source vec4 offset, byte counter index
-    uvec4 pose;    // camera source offset, byte counter index, cascade culled faces, clockwise front face
+    uvec4 pose;    // camera source offset, byte counter index, cascade culled faces, clockwise front and material stride bits
 };
 layout(std430, binding = 0) readonly buffer Feedback { uvec4 words[]; } source;
 // Two packed VkAccelerationStructureInstanceKHR records precede the caster table.
@@ -88,8 +88,9 @@ void main() {
     bool cached = first == scene.rigid_draw && (caster.instances[RIGID_MASK_WORD] & INSTANCE_MASK) != 0u;
     bool posed = d.pose.y != 0u;
     bool valid = !cached && local_triangle < available;
+    uint pose_stride = (d.pose.w & 2u) != 0u ? 4u : 1u;
     if (posed)
-        valid = valid && source.words[d.pose.y / 4][d.pose.y % 4] / 48u == available;
+        valid = valid && source.words[d.pose.y / 4][d.pose.y % 4] / (48u * pose_stride) == available;
     if (valid) {
         mat4 world = inverse(transpose(d.clip_from_world_rows));
         for (uint i = 0; i < 3; i++) {
@@ -113,12 +114,12 @@ void main() {
         if (posed && valid) {
             mat4 clip_to_eye = transpose(d.posed_clip_to_eye_rows);
             for (uint i = 0; i < 3; i++) {
-                vec4 p = clip_to_eye * uintBitsToFloat(source.words[d.pose.x + local_triangle * 3 + i]);
+                vec4 p = clip_to_eye * uintBitsToFloat(source.words[d.pose.x + (local_triangle * 3 + i) * pose_stride]);
                 valid = valid && all(lessThanEqual(abs(vertices[i] - p.xyz), vec3(.002)));
             }
             if (d.pose.z != 0u) {
                 float winding = determinant(mat2(screen[1] - screen[0], screen[2] - screen[0]));
-                bool front = d.pose.w != 0u ? winding > 0.0 : winding < 0.0;
+                bool front = (d.pose.w & 1u) != 0u ? winding > 0.0 : winding < 0.0;
                 valid = valid && winding != 0.0 && (d.pose.z & (front ? 1u : 2u)) == 0u;
             }
         }

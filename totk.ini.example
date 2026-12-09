@@ -693,3 +693,4 @@
 # RT04 developer capture uses TOTK_DUMP_RT04 and TOTK_RT04_SHADOWS in the environment.
 # RT05 developer capture uses TOTK_DUMP_RT05, TOTK_RT05_SHADOWS and TOTK_RT05_DEBUG.
 # RT07 developer capture uses TOTK_DUMP_RT07 and TOTK_VK_RAY_QUERY in the environment.
+# RT08 uses TOTK_DUMP_RT08 and TOTK_VK_RAY_QUERY. Set TOTK_RT08_TRACE=1 for material hits or TOTK_RT08_REFLECTIONS=1 for the reflection diagnostic.

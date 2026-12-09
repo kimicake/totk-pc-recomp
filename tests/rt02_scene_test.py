@@ -288,6 +288,7 @@ static int64_t geometry_world_us = 6000000, rt04_times[8];
 static unsigned rt04_step, rt04_steps;
 static uint64_t rt04_previous_fence, issued, done;
 static int vk_rt04_tracking, resets, rt05_burst, vk_rt05_shadows, vk_rt06_ambient, vk_rt07_local, mode;
+static int vk_rt08_reflections, vk_rt08_trace;
 static int rt05_mode(void) { return vk_rt06_ambient ? 1 : mode; }
 #include <string.h>
 static const char *request, *ambient_request, *local_request;
@@ -306,7 +307,7 @@ static const char *cfg_get(const char *name) {
 static int vk_sync_fence_wait(uint64_t value, uint64_t timeout) {
     assert(value == issued && timeout == UINT64_MAX); done = value; return 1;
 }
-static struct {int valid;} rt03_frame, rt03_light;
+static struct {int valid;} rt03_frame, rt03_light, rt08_light;
 static int geometry_started, finished, seq, vk_dump_armed, supported, allocations, drains;
 static int rec_lock, img_lock;
 static int rt03_capture, rt03_shadows, vk_rt03_ready, vk_rt03_timing, vk_rt03_warm;
@@ -335,6 +336,7 @@ static void plat_mutex_lock(int *lock) { (void)lock; }
 static void plat_mutex_unlock(int *lock) { (void)lock; }
 static void vk_sync_finish(void) { drains++; }
 static void vk_scene_capture_finish(const char *out) { (void)out; }
+static void vk_rt08_save_hits(const char *out) { (void)out; }
 static int close_file(FILE *file) { (void)file; return 0; }
 #define fclose close_file
 """
@@ -502,6 +504,26 @@ int main(void) {
     assert(!vk_rt07_local && !vk_rt03_timing && !dump_frame && !geometry_world_us);
     assert(releases == 3 && !rt07_resources_ready);
 
+    fail_arena = finished = geometry_started = 0;
+    rt03_capture = rt03_shadows = vk_rt08_reflections = vk_rt08_trace = 1;
+    mock_world = geometry_world_us = 17000000;
+    dump_frame = UINT64_MAX;
+    rt04_step = 0;
+    rt04_steps = 2;
+    issued = 41;
+    done = issued - 1;
+    before = resets;
+    arm_timing();
+    assert(vk_rt03_timing);
+    vk_dump_present(100);
+    assert(dump_frame == 101 && vk_dump_armed);
+    rt08_light.valid = 1;
+    vk_dump_present(101);
+    assert(done == issued && resets == before + 1 && !rt08_light.valid);
+    assert(rt04_step == 1 && dump_frame == 102 && vk_dump_armed);
+    vk_dump_present(102);
+    assert(rt04_step == 2 && !vk_rt03_timing && !vk_dump_armed);
+
     return 0;
 }
 """
@@ -604,7 +626,10 @@ int main(void) {
             source = work / 'fixture.vert'
             source.write_text('#version 450\nlayout(location=0) in vec3 p;\n'
                               'layout(location=0) out vec4 uv;\n'
-                              'void main(){gl_Position=vec4(p,1.0); uv=vec4(p.xy,0,1);}\n')
+                              'layout(location=1) out vec4 normal;\n'
+                              'layout(location=2) out vec4 tangent;\n'
+                              'void main(){gl_Position=vec4(p,1.0); uv=vec4(p.xy,0,1);'
+                              'normal=vec4(0,0,1,0); tangent=vec4(1,0,0,1);}\n')
             original = work / 'fixture.spv'
             subprocess.run([glslc, '--target-env=vulkan1.1', str(source), '-o', str(original)], check=True)
             dll = work / 'patcher.dll'
@@ -616,9 +641,10 @@ import ctypes as c
 import pathlib as p
 import sys
 lib, spirv, output = map(p.Path, sys.argv[1:4])
-with_uv = sys.argv[4] == 'uv'
+mode = sys.argv[4]
 module = c.CDLL(str(lib))
-func = module.vk_scene_xfb_spirv_uv if with_uv else module.vk_scene_xfb_spirv
+suffix, extra_words = {'position': ('', 18), 'uv': ('_uv', 30), 'material': ('_material', 54)}[mode]
+func = getattr(module, 'vk_scene_xfb_spirv' + suffix)
 func.argtypes = [c.POINTER(c.c_uint32), c.c_size_t, c.POINTER(c.c_size_t)]
 func.restype = c.POINTER(c.c_uint32)
 def patch(raw):
@@ -627,14 +653,14 @@ def patch(raw):
     return func(words, len(words), c.byref(length)), length.value
 raw = spirv.read_bytes()
 words, length = patch(raw)
-assert words and length == len(raw) // 4 + (30 if with_uv else 18)
+assert words and length == len(raw) // 4 + extra_words
 out = c.string_at(words, 4 * length)
 output.write_bytes(out)
 for invalid in (raw[:24], out, bytes(len(raw))):
     words, length = patch(invalid)
     assert not words and not length
 """
-            for mode in ('position', 'uv'):
+            for mode in ('position', 'uv', 'material'):
                 patched = work / f'capture-{mode}.spv'
                 subprocess.run([sys.executable, '-c', wrapper, str(dll), str(original), str(patched), mode], check=True)
                 subprocess.run([validator, '--target-env', 'vulkan1.3', str(patched)], check=True)
