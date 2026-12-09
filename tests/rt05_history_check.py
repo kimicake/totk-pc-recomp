@@ -726,7 +726,7 @@ static float cam[148*4], light_class[26*4];
 static int emitted, backed, offset, selected, preparations, backing_is_live, select_mirror, begun, ended;
 static uint64_t pending_index_addr, query_samples;
 static uintptr_t filter_buffer;
-int vk_rt04_capture, vk_rt08_capture, vk_rt08_trace, vk_rt08_reflections;
+int vk_rt04_capture, vk_rt08_capture, vk_rt08_trace, vk_rt08_screen, vk_rt09_diffuse;
 static const VkTexImage *composite_texture_by_id(int id, view_t *view, int *has_view) {
     if (id>=101 && id<=104) {
         if (has_view) *has_view = 0;
@@ -1127,7 +1127,7 @@ static void coverage_warm(void) {
     harness += '''
 int main(void) {
     vk_rt05_shadows = 0;
-    vk_rt08_reflections = 1;
+    vk_rt08_screen = 1;
     VkExec rt08_exec = {0};
     VkExecTarget rt08_scene = {.image = (VkImage)(uintptr_t)5, .format = VK_FORMAT_B10G11R11_UFLOAT_PACK32,
                                .width = 1600, .height = 896, .samples = 1, .layers = 1,
@@ -1147,7 +1147,7 @@ int main(void) {
     assert(!rt08_light.invalid);
     vk_dump_lighting_image_write(&rt08_exec, &guide, 0, 0);
     assert(rt08_light.invalid);
-    vk_rt08_reflections = 0;
+    vk_rt08_screen = 0;
     vk_rt05_shadows = 1;
     class_clear();
     coverage_warm();

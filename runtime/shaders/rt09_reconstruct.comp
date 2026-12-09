@@ -1,0 +1,173 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D device_depth;
+layout(binding = 1) uniform sampler2D linear_depth;
+layout(binding = 2) uniform sampler2D classes;
+layout(binding = 3) uniform sampler2D packed_normal;
+layout(std430, binding = 4) readonly buffer Raw { vec4 values[]; } raw;
+layout(std430, binding = 5) readonly buffer Status {
+    vec4 lower, upper;
+    uvec4 values[];
+} status;
+
+struct History {
+    vec4 light, sample_value;
+    uvec4 guide;
+};
+layout(std430, binding = 6) readonly buffer Previous { History values[]; } previous;
+layout(std430, binding = 7) writeonly buffer Current { History values[]; } current;
+layout(std430, binding = 8) writeonly buffer Output {
+    uint applied;
+    vec4 values[];
+} output_data;
+#define RT09_WORK_BINDING 9
+#include "rt09_work.glsl"
+layout(binding = 10) uniform accelerationStructureEXT scene;
+layout(std430, binding = 11) readonly buffer Donors { DonorPoint values[]; } donors;
+
+#include "rt09_donor_visibility.glsl"
+
+layout(push_constant) uniform Camera {
+    vec4 projection;
+    vec4 world_from_view[3];
+    vec4 previous_from_view[3];
+    vec4 previous_projection;
+} frame;
+
+#include "rt08_receiver.glsl"
+
+const ivec2 GRID = SIZE / 4;
+const vec3 LUMINANCE = vec3(.2126, .7152, .0722);
+
+struct Surface {
+    vec3 position, normal;
+    float roughness, motion_class;
+};
+struct Tile {
+    Surface surface;
+    vec4 light;
+};
+shared Tile tiles[4];
+
+uint index_at(ivec2 p) { return uint(p.x + GRID.x * p.y); }
+
+vec3 to_world(vec3 v) {
+    return vec3(dot(frame.world_from_view[0].xyz, v),
+                dot(frame.world_from_view[1].xyz, v),
+                dot(frame.world_from_view[2].xyz, v));
+}
+
+bool surface_at(ivec2 screen, out Surface surface) {
+    vec4 clip_depth = vec4(frame.world_from_view[0].w, frame.world_from_view[1].w,
+                          frame.world_from_view[2].w, frame.previous_projection.w);
+    vec3 n;
+    if (!screen_receiver(screen, frame.projection, clip_depth, surface.position, n, surface.roughness))
+        return false;
+    surface.normal = normalize(to_world(n));
+    surface.motion_class = texelFetch(classes, screen, 0).g;
+    return true;
+}
+
+bool matches(Surface a, Surface b) {
+    return a.motion_class == b.motion_class && a.roughness == b.roughness &&
+           dot(a.normal, b.normal) >= .98 &&
+           abs(a.position.z - b.position.z) <= max(.025, .006 * -a.position.z);
+}
+
+uvec4 surface_guide(Surface s) {
+    return uvec4(s.motion_class == 0 ? floatBitsToUint(-s.position.z) : 0,
+                 packSnorm4x8(vec4(s.normal, 0)), floatBitsToUint(s.roughness), 0);
+}
+
+vec4 reconstruct(ivec2 tile, Surface s) {
+    uint i = index_at(tile);
+    vec4 sample_value = raw.values[i];
+    float mean = dot(sample_value.rgb, LUMINANCE);
+    uvec4 counts = status.values[i];
+    float second = uintBitsToFloat(counts.w) / float(max(1u, counts.x + counts.y));
+    float variance = max(0, second - mean * mean) + (1 - sample_value.w) * mean * mean;
+    vec3 diffuse = sample_value.rgb;
+    // Limit temporal color to the measured local signal even when variance is high.
+    vec3 tolerance = vec3(min(.001, .25 * sqrt(variance)));
+    vec4 here = vec4(s.position, 1);
+    float history_weight = 0;
+    if (s.motion_class == 0 && (int(frame.previous_projection.z) & 1) != 0) {
+        vec3 p = vec3(dot(frame.previous_from_view[0], here), dot(frame.previous_from_view[1], here),
+                      dot(frame.previous_from_view[2], here));
+        if (p.z < 0) {
+            vec2 uv = p.xy * frame.previous_projection.xy / -p.z * vec2(.5, -.5) + .5;
+            if (all(greaterThanEqual(uv, vec2(0))) && all(lessThan(uv, vec2(1)))) {
+                History old = previous.values[index_at(ivec2(uv * vec2(GRID)))];
+                float old_depth = uintBitsToFloat(old.guide.x);
+                if (old_depth > 0 && abs(old_depth + p.z) < max(.02, .005 * old_depth) &&
+                    dot(unpackSnorm4x8(old.guide.y).xyz, s.normal) >= .98 &&
+                    old.guide.z == floatBitsToUint(s.roughness) &&
+                    all(lessThanEqual(abs(old.sample_value.rgb - sample_value.rgb), vec3(.001))) &&
+                    old.sample_value.w == sample_value.w &&
+                    all(lessThanEqual(abs(old.light.rgb - sample_value.rgb), tolerance))) {
+                    // Current visibility and radiance bound the influence of the preceding frame.
+                    history_weight = min(.5, variance / (variance + mean * mean + 1e-6));
+                    diffuse = mix(diffuse, old.light.rgb, history_weight);
+                }
+            }
+        }
+        if (history_weight > 0) atomicAdd(work.reused, 1);
+        else atomicAdd(work.rejected, 1);
+    }
+    current.values[i] = History(vec4(diffuse, history_weight), sample_value, surface_guide(s));
+    return vec4(diffuse, sample_value.w);
+}
+
+bool sees_donors(Surface s, uint tile_index) {
+    // A normal offset can cross nearby geometry even at the traced anchor.
+    vec3 origin = to_world(s.position);
+    uint first = (status.values[tile_index].z >> 8) * SAMPLE_COUNT;
+    for (uint j = 0; j < SAMPLE_COUNT; ++j) {
+        DonorPoint donor = donors.values[first + j];
+        if (donor.primitive == ~0u) continue;
+        atomicAdd(work.connection_rays, 1);
+        if (!donor_visible(origin, s.normal, donor.position, donor.primitive, donor.normal, donor.front_face != 0u)) {
+            atomicAdd(work.blocked, 1);
+            return false;
+        }
+    }
+    return true;
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (all(equal(pixel, ivec2(0)))) output_data.applied = 0;
+    ivec2 tile = pixel / 4;
+    ivec2 local_tile = ivec2(gl_LocalInvocationID.xy) / 4;
+    uint lane = uint(local_tile.x + 2 * local_tile.y);
+    if (all(equal(pixel % 4, ivec2(0)))) {
+        Surface s;
+        vec4 light = vec4(0);
+        uint i = index_at(tile);
+        ivec2 center = tile * 4 + 2;
+        if (work.covered_pixels <= DIFFUSE_TILE_LIMIT && raw.values[i].w > 0 &&
+            surface_at(center, s) && sees_donors(s, i)) {
+            light = reconstruct(tile, s);
+        } else {
+            bool debug = frame.previous_projection.z >= 2;
+            uvec4 guide = debug && surface_at(center, s) ? surface_guide(s) : uvec4(0);
+            s = Surface(vec3(0), vec3(0), 0, 0);
+            current.values[i] = History(vec4(0), vec4(0), guide);
+        }
+        tiles[lane] = Tile(s, light);
+    }
+    barrier();
+    Tile anchor = tiles[lane];
+    Surface s;
+    vec4 light = vec4(0);
+    if (anchor.light.w > 0 &&
+        (all(equal(pixel % 4, ivec2(2))) || (surface_at(pixel, s) && matches(anchor.surface, s) &&
+                                           sees_donors(s, index_at(tile))))) {
+        light = anchor.light;
+        atomicAdd(work.filtered_pixels, 1);
+    }
+    output_data.values[pixel.x + pixel.y * SIZE.x] = light;
+}

@@ -1,0 +1,78 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 32) in;
+#define RT09_WORK_BINDING 13
+#include "rt09_work.glsl"
+#include "rt08_sampling.glsl"
+#include "rt08_surface.glsl"
+#include "rt08_screen.glsl"
+#include "rt09_diffuse.glsl"
+
+const ivec2 DIFFUSE_SIZE = SIZE / 4;
+const uint DIFFUSE_SCAN = 0x20000000u;
+layout(std430, binding = 15) writeonly buffer Donors { DonorPoint values[]; } donors;
+const float DIFFUSE_RANGE = 3.0;
+
+void main() {
+    if ((pc.mesh.w & BUILD_BOUNDS) != 0u) {
+        bounds();
+        return;
+    }
+    uint lane = gl_GlobalInvocationID.x, i = lane, mask = 0;
+    bool scan = (pc.mesh.w & DIFFUSE_SCAN) != 0u;
+    if (!scan) {
+        if (lane >= work.count || work.count > work.candidates.length()) return;
+        uint candidate = work.candidates[lane];
+        i = candidate & 0xffffffu;
+        mask = candidate >> 24;
+    }
+    if (i >= uint(DIFFUSE_SIZE.x * DIFFUSE_SIZE.y) || i >= pixels.length()) return;
+    bool diagnostic = (pc.mesh.w & NO_DIAGNOSTICS) == 0u && i < output_data.status.length();
+    if (scan) {
+        pixels[i] = vec4(0);
+        if (diagnostic) output_data.status[i] = uvec4(0);
+    }
+    ivec2 screen = ivec2(i % uint(DIFFUSE_SIZE.x), i / uint(DIFFUSE_SIZE.x)) * 4 + 2;
+    vec3 p, n;
+    float roughness;
+    // Match the verified outdoor lighting mode used by RT06.
+    bool outdoors = mode[2].y == 1 && mode[2].w == 1 && mode[1].y < 1 && mode[3].z > 0;
+    if (!outdoors || !receiver(screen, p, n, roughness)) return;
+    vec3 origin = p + n * .025;
+    DiffuseEstimate result = DiffuseEstimate(vec3(0), 0, 0, 0, 0, 0);
+    float pixel_angle = 8.0 / min(pc.projection.x * float(SIZE.x), pc.projection.y * float(SIZE.y));
+    for (uint j = 0; j < SAMPLE_COUNT; ++j) {
+        vec3 direction = diffuse_sample(n, j, SAMPLE_COUNT, .125);
+        if (scan) {
+            if (reaches_material(origin, direction, DIFFUSE_RANGE)) mask |= 1u << j;
+        } else {
+            uint sample_index = lane * SAMPLE_COUNT + j;
+            donors.values[sample_index].primitive = ~0u;
+            if ((mask & (1u << j)) == 0u) {
+                ++result.unknown;
+                continue;
+            }
+            Hit hit = trace_hit(origin, direction, DIFFUSE_RANGE, pixel_angle, false);
+            // The captured casters prove a hit. A native miss has no certified sky corridor.
+            uint status = hit.status.x == 1 ? DIFFUSE_UNCOVERED : hit.status.x;
+            uint previous_hits = result.hits;
+            diffuse_accumulate(result, hit.radiance_distance.rgb, status);
+            if (result.hits > previous_hits)
+                donors.values[sample_index] = DonorPoint(origin + direction * hit.radiance_distance.w,
+                    hit.status.w, hit.normal_roughness.xyz, uint(hit.uv_metallic.w));
+        }
+    }
+    if (scan) {
+        if (mask == 0) return;
+        uint index = atomicAdd(work.count, 1);
+        if (index < work.candidates.length()) work.candidates[index] = i | (mask << 24);
+        return;
+    }
+    atomicAdd(work.diffuse_rays, uint(bitCount(mask)));
+    pixels[i] = diffuse_pixel(result, SAMPLE_COUNT);
+    if (result.hits != 0) atomicAdd(work.covered_pixels, 1);
+    if (diagnostic)
+        output_data.status[i] = uvec4(result.hits, result.sky, result.unknown | (lane << 8),
+                                    floatBitsToUint(result.luminance_squared));
+}

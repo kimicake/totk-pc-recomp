@@ -1890,7 +1890,7 @@ static void tex_info_full(VkExec *ex, const GfxShaderRes *r, uint64_t h, int sto
         if (img && storage) {
             vk_texture_storage_bound_locked(img);
             // Use the image selected for this descriptor while the slot remains locked.
-            if (view && (r->flags & 4) && vk_dump_armed && (vk_rt05_shadows || vk_rt07_local || vk_rt08_reflections))
+            if (view && (r->flags & 4) && vk_dump_armed && (vk_rt05_shadows || vk_rt07_local || vk_rt08_screen))
                 vk_dump_lighting_image_write(ex, img, 0, 0);
         }
         if (img && !storage && ex->nfbl && in_fbl(ex, img->image)) layout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
@@ -3044,7 +3044,7 @@ static int bind_resources(VkExec *ex, const VkPipeInfo *info, const uint64_t *bg
                 o->buffer = vk_rt07_scene_binding();
             } else if (r->slot == GFX_SSBO_RT08_PIXELS) {
                 reflection_desc = o;
-                o->buffer = zero_info(16);
+                o->buffer = zero_info(vk_rt09_diffuse ? 32 : 16);
             } else {
                 for (uint32_t k = 0; k < cnt; k++) BI_CUR(k), o[k].buffer = ssbo_info(ex, st, r, r->flags & 1);
             }
@@ -3114,12 +3114,15 @@ static int bind_resources(VkExec *ex, const VkPipeInfo *info, const uint64_t *bg
         }
         nd += cnt;
     }
+    int rt05_bound = 0;
     if (reflection_desc) {
-        if (vk_rt08_reflection_bound(ex)) reflection_desc->buffer = vk_rt08_pixel_binding();
+        if (vk_rt08_reflection_bound(ex)) {
+            reflection_desc->buffer = vk_rt08_pixel_binding();
+            if (vk_rt09_diffuse) rt05_bound = VK_RT05_COVERED;
+        }
         D->RS.volatile_ = 1;
     }
     // The composite's filter constants must come from this draw's finished descriptor build.
-    int rt05_bound = 0;
     if (track_class && coverage_desc) {
         coverage_desc->buffer = vk_sun_composite_mask();
         rt05_bound = VK_RT05_UNVERIFIED_CLASS;
@@ -3861,9 +3864,10 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart, const 
         if (vk_rt03_warm) {
             vk_pipeline_graphics_capture(&variant, NULL, 1);
         } else {
-            // A camera transition can first expose this caster during the RT05 burst.
+            // A camera transition can first expose this caster during the burst.
             // Queue a missing variant without waiting; this draw uses raster until the worker finishes.
-            capture_pipe = vk_pipeline_graphics_capture(&variant, &capture_info, capture && (vk_rt05_shadows || vk_rt07_local));
+            capture_pipe = vk_pipeline_graphics_capture(&variant, &capture_info,
+                capture && (vk_rt05_shadows || vk_rt07_local || vk_rt09_diffuse));
             if (capture_pipe) {
                 s = variant;
                 sp = &s;
@@ -3889,7 +3893,7 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart, const 
         }
     }
     int reflection_variant = 0;
-    if (vk_rt08_reflections && !capture_pipe && (vk_rt03_warm || (capture && verified_packet))) {
+    if (vk_rt08_screen && !capture_pipe && (vk_rt03_warm || (capture && verified_packet))) {
         const GfxShader *reflection = vk_rt08_reflection_shader(ex, sp, indexed, draw_viewport(ex));
         if (reflection) {
             VkPipeState variant = *sp;
@@ -5210,7 +5214,7 @@ static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
         if (coverage) {
             vkCmdEndQuery(ex->cb, coverage, 0);
             ex->recorded += 2;
-            vk_dump_rt05_composite_drawn(ex);
+            if (!vk_rt09_diffuse) vk_dump_rt05_composite_drawn(ex);
         }
     }
     if (geometry) vk_dump_rt05_class_drawn(ex, &D->B.st, prepared == DRAW_RT05_CLASS_TRACKED);

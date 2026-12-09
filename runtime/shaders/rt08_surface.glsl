@@ -7,6 +7,10 @@ layout(binding = 5) uniform samplerCube environment;
 layout(std140, binding = 7) uniform NativeLighting { vec4 mode[4]; };
 layout(binding = 14) uniform sampler2D material_parameters;
 
+#ifdef RT09_WORK_BINDING
+#include "rt09_shadow.glsl"
+#endif
+
 struct Hit {
     vec4 radiance_distance;
     vec4 normal_roughness;
@@ -88,24 +92,32 @@ Hit trace_hit(vec3 origin, vec3 direction, float limit, float pixel_angle, bool 
     float lambert = max(0, dot(n, pc.sun_direction.xyz));
     vec3 direct = vec3(0);
     if (lambert > 0) {
-        rayQueryEXT shadow;
         vec3 surface = origin + direction * distance;
+#ifdef RT09_WORK_BINDING
+        atomicAdd(work.shadow_rays, 1);
+        if (!diffuse_shadow_known(surface, pc.sun_direction.xyz, primitive)) return hit;
+#else
+        rayQueryEXT shadow;
         rayQueryInitializeEXT(shadow, scene, gl_RayFlagsNoneEXT, 0xff,
                               surface + n * .025, .005, pc.sun_direction.xyz, 64.0);
         while (rayQueryProceedEXT(shadow)) {
             if (rayQueryGetIntersectionTypeEXT(shadow, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
                 rayQueryConfirmIntersectionEXT(shadow);
         }
-        if (rayQueryGetIntersectionTypeEXT(shadow, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+        if (rayQueryGetIntersectionTypeEXT(shadow, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
             direct = lambert * pc.sun_color.rgb;
-        else if (rayQueryGetIntersectionGeometryIndexEXT(shadow, true) != 0)
+        } else if (rayQueryGetIntersectionGeometryIndexEXT(shadow, true) != 0)
             return hit;
+#endif
     }
     vec3 base = textureLod(base_color, uv, lod).rgb;
     uint packed = uint(clamp(textureLod(material_parameters, uv, lod).r, 0, 1) * 255.0);
     hit.radiance_distance.rgb = base * (ambient + direct) * 0.318309886;
     hit.normal_roughness = vec4(n, float(packed & 252u) / 252.0);
     hit.uv_metallic = vec4(uv, 0, 0);
+#ifdef RT09_WORK_BINDING
+    hit.uv_metallic.w = float(rayQueryGetIntersectionFrontFaceEXT(ray, true));
+#endif
     hit.status.x = 0;
     return hit;
 }

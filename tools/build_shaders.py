@@ -20,17 +20,22 @@ ROOT = Path(__file__).resolve().parent.parent
 BIN = Path(r'C:\msys64\ucrt64\bin')   # Windows; elsewhere glslc and spirv-val come from PATH
 WIN = os.name == 'nt'
 TARGET = 'vulkan1.1'
-TARGETS = {'ray_query.comp': 'vulkan1.2', 'ray_scene.comp': 'vulkan1.2', 'rt08_hit.comp': 'vulkan1.2', 'rt08_scene.comp': 'vulkan1.2', 'rt08_reflection.comp': 'vulkan1.2', 'rt08_reflection_scan.comp': 'vulkan1.2', 'sun_visibility.comp': 'vulkan1.2'}   # SPIR-V 1.4 or newer for VK_KHR_ray_query
+TARGETS = {'ray_query.comp': 'vulkan1.2', 'ray_scene.comp': 'vulkan1.2', 'rt08_hit.comp': 'vulkan1.2', 'rt09_fixture.comp': 'vulkan1.2', 'rt09_diffuse.comp': 'vulkan1.2', 'rt09_reconstruct.comp': 'vulkan1.2', 'rt08_scene.comp': 'vulkan1.2', 'rt08_reflection.comp': 'vulkan1.2', 'rt08_reflection_scan.comp': 'vulkan1.2', 'sun_visibility.comp': 'vulkan1.2'}   # SPIR-V 1.4 or newer for VK_KHR_ray_query
 STAGES = {'.comp': 'compute', '.vert': 'vertex', '.frag': 'fragment'}
 
 
 def source_hash(src):
     source = src.read_bytes().replace(b'\r\n', b'\n')
     includes = {
-        'rt08_hit.comp': ('rt08_sampling.glsl',),
+        'rt08_hit.comp': ('rt08_hit_eval.glsl', 'rt08_sampling.glsl'),
+        'rt09_fixture.comp': ('rt08_hit_eval.glsl', 'rt08_sampling.glsl', 'rt09_diffuse.glsl',
+                              'rt09_donor_visibility.glsl', 'rt09_shadow.glsl'),
+        'rt09_reconstruct.comp': ('rt08_receiver.glsl', 'rt09_work.glsl', 'rt09_donor_visibility.glsl'),
+        'rt09_diffuse.comp': ('rt08_surface.glsl', 'rt08_sampling.glsl', 'rt08_screen.glsl',
+                              'rt08_receiver.glsl', 'rt09_diffuse.glsl', 'rt09_work.glsl', 'rt09_shadow.glsl'),
         'rt08_scene.comp': ('rt08_surface.glsl', 'rt08_sampling.glsl'),
-        'rt08_reflection.comp': ('rt08_surface.glsl', 'rt08_sampling.glsl', 'rt08_screen.glsl'),
-        'rt08_reflection_scan.comp': ('rt08_surface.glsl', 'rt08_sampling.glsl', 'rt08_screen.glsl'),
+        'rt08_reflection.comp': ('rt08_surface.glsl', 'rt08_sampling.glsl', 'rt08_screen.glsl', 'rt08_receiver.glsl'),
+        'rt08_reflection_scan.comp': ('rt08_surface.glsl', 'rt08_sampling.glsl', 'rt08_screen.glsl', 'rt08_receiver.glsl'),
     }
     for name in includes.get(src.name, ()):
         source += b'\0' + (src.parent / name).read_bytes().replace(b'\r\n', b'\n')

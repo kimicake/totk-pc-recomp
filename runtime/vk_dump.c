@@ -52,8 +52,9 @@ static int rt03_capture, rt03_shadows;
 int vk_rt03_ready, vk_rt03_timing, vk_rt03_warm;
 int vk_rt04_capture, vk_rt04_tracking;
 int vk_rt05_shadows, vk_rt05_debug;
-int vk_rt06_ambient, vk_rt07_local, vk_rt08_capture, vk_rt08_trace, vk_rt08_reflections;
-static int rt05_burst, rt07_resources_ready;
+int vk_rt06_ambient, vk_rt07_local, vk_rt08_capture, vk_rt08_trace, vk_rt08_screen, vk_rt09_diffuse, vk_rt09_history_debug;
+static int rt05_burst, rt07_resources_ready, rt09_resources_ready;
+static unsigned rt09_windows, rt09_window;
 #define RT05_FRAMES 16
 #define RT08_TIMING_FRAMES 16
 unsigned vk_rt04_probe_indices;
@@ -2471,7 +2472,7 @@ static void rt05_export(VkExec *ex, VkImage image, VkFormat format, unsigned w, 
 
 static int rt03_scene_view(const VkExecTarget *target) {
     // Verified consumers key the scene by image and must address the same color subresource.
-    return !(vk_rt05_shadows || vk_rt08_reflections) || (target->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+    return !(vk_rt05_shadows || vk_rt08_screen) || (target->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
         target->width == 1600 && target->height == 896 && target->samples == 1 &&
         !target->level && !target->base_layer && target->layers == 1 && !target->is3d && !target->blocks &&
         target->view_type == VK_IMAGE_VIEW_TYPE_2D);
@@ -2574,7 +2575,7 @@ static void rt08_image_write(VkImage image);
 
 void vk_dump_lighting_image_write(const VkExec *ex, const VkTexImage *image, uint32_t level, uint32_t layer) {
     if (!image || ex->chunked || !vk_dump_geometry_active()) return;
-    if (vk_rt08_reflections) rt08_image_write(image->image);
+    if (vk_rt08_screen) rt08_image_write(image->image);
     if (vk_rt07_local) {
         // The native R32 sampler view and copied D32 receiver both use mip 0 and layer 0.
         if (!rt07_receiver_subresource(image->image, level, layer)) return;
@@ -2643,7 +2644,7 @@ static void rt08_lighting_draw(VkExec *ex, const VkPipeState *state, VkViewport 
     uint64_t slot_token = vk_texture_slot_token(NVN_HANDLE_TEX(handle));
     int measured_depth = rt05_bound_texture(ex, GFX_STAGE_FS, 7, 1, NULL) == rt03_light.device &&
                          rt05_bound_texture(ex, GFX_STAGE_FS, 4, 1, NULL) == rt03_light.linear;
-    if (vk_rt08_reflections) {
+    if (vk_rt08_screen) {
         VkRt08Lighting *data = &rt08_light.data;
         const VkTexImage *normals = rt05_bound_texture(ex, GFX_STAGE_FS, 1, 4, NULL);
         measured_depth = measured_depth && rt08_light.classes && normals && normals == rt08_light.normals &&
@@ -2676,7 +2677,7 @@ static void rt08_lighting_draw(VkExec *ex, const VkPipeState *state, VkViewport 
     rt08_light.fence = ex->fence;
     rt08_light.handle = handle;
     rt08_light.token = slot_token;
-    if (vk_rt08_reflections) {
+    if (vk_rt08_screen) {
         rt08_light.guides[0] = rt08_light.classes->image;
         rt08_light.guides[1] = rt08_light.normals->image;
         rt08_light.guides[2] = rt03_light.device->image;
@@ -2695,7 +2696,7 @@ static const VkRt08Lighting *rt08_lighting_current(VkExec *ex) {
                 rt08_light.data.environment.sampler == vk_sampler_by_id_locked(NVN_HANDLE_SAMP(rt08_light.handle));
     vk_texture_unlock();
     for (unsigned i = 0; i < ex->pass_ncolor; ++i) valid &= ex->color[i].img != image;
-    if (valid && vk_rt08_reflections) {
+    if (valid && vk_rt08_screen) {
         const VkTexImage *classes = rt08_light.classes;
         VkImageView view = !classes->gone ? vk_exec_target_view(classes, classes->format,
             VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0) : VK_NULL_HANDLE;
@@ -2725,9 +2726,11 @@ const GfxShader *vk_rt08_reflection_shader(VkExec *ex, const VkPipeState *state,
         uint64_t source_words;
         const uint32_t *source = gfx_shader_spirv(original, &source_words);
         size_t words;
-        uint32_t *patched = vk_rt08_reflection_spirv(source, (size_t)source_words, &words);
+        int proof = vk_rt09_fragment_proof();
+        uint32_t *patched = vk_rt09_diffuse ? vk_rt09_diffuse_spirv(source, (size_t)source_words, &words, proof) :
+                                             vk_rt08_reflection_spirv(source, (size_t)source_words, &words);
         variant = patched ? gfx_shader_storage_variant(original, patched, words,
-                             VK_RT08_BINDING, GFX_SSBO_RT08_PIXELS, 0) : NULL;
+                             VK_RT08_BINDING, GFX_SSBO_RT08_PIXELS, proof) : NULL;
         free(patched);
     }
     return variant;
@@ -2744,7 +2747,8 @@ static int rt08_class_zero(VkExec *ex) {
 }
 
 int vk_rt08_reflection_bound(VkExec *ex) {
-    if (rt08_light.invalid || !vk_rt08_pixel_binding().buffer || !rt08_class_zero(ex)) return 0;
+    if (rt08_light.invalid || !vk_rt08_pixel_binding().buffer || !rt08_class_zero(ex) ||
+        (vk_rt09_diffuse && !vk_sun_composite_ready(ex))) return 0;
     const int slots[] = {1, 4, 9};
     const VkDescriptorImageInfo expected[] = {rt08_light.data.normals, rt08_light.data.linear_depth,
                                               rt08_light.data.environment};
@@ -2759,7 +2763,8 @@ int vk_rt08_reflection_bound(VkExec *ex) {
     vk_texture_unlock();
     if (valid) {
         rt08_light.sampled = 1;
-        rt_log("rt08: native class-zero composite bound the reflection result at world %lld us",
+        rt_log(vk_rt09_diffuse ? "rt09: native class-zero composite bound diffuse radiance at world %lld us" :
+                                 "rt08: native class-zero composite bound the reflection result at world %lld us",
                (long long)frame_step_world_us());
     }
     return valid;
@@ -2778,7 +2783,7 @@ static void rt03_lighting_end(VkExec *ex, int pass) {
         rt03_frame.scene = ex->color[5].image;
         rt03_frame.device = ex->depth.image;
         rt03_frame.linear = ex->color[7].image;
-        if (vk_rt08_reflections && rt08_image_view(&ex->color[0]) && rt08_image_view(&ex->color[3])) {
+        if (vk_rt08_screen && rt08_image_view(&ex->color[0]) && rt08_image_view(&ex->color[3])) {
             rt08_light.classes = ex->color[0].img;
             rt08_light.normals = ex->color[3].img;
         }
@@ -3114,7 +3119,7 @@ void vk_dump_draw(VkExec *ex, const VkPipeState *s, VkPipeline p, const VkPipeIn
         rt03_lighting_draw(ex, s, viewport, verified_packet);
         if (vk_rt07_local) rt07_depth_draw(ex, s, viewport, verified_packet);
         if (vk_rt08_trace) rt08_lighting_draw(ex, s, viewport, verified_packet);
-        if (vk_rt08_reflections) {
+        if (vk_rt08_screen) {
             for (unsigned i = 0; i < ex->pass_ncolor; i++)
                 if (vk_pipeline_target_wmask(s, (int)i)) rt08_image_write(ex->color[i].image);
             if (s->ds.dt && s->ds.dw) rt08_image_write(ex->depth.image);
@@ -3220,6 +3225,7 @@ static void rt07_copy_resolved_depth(VkExec *ex) {
 void vk_dump_pass_end(VkExec *ex) {
     plat_mutex_lock(&rec_lock);
     if (!active()) goto out;
+    if (vk_rt09_diffuse) vk_rt09_composite_end(ex);
     int n = seq++;
     if (vk_rt03_timing) {
         if (vk_dump_geometry_active()) {
@@ -3389,23 +3395,27 @@ void vk_dump_init(int before_guest) {
     int local_requested = (!burst || !*burst) && local && *local;
     if (local_requested) burst = local;
     int requested = burst && *burst;
-    int startup_burst = requested && !local_requested;
+    const char *shadow = cfg_get("TOTK_DUMP_RT03");
+    const char *dynamic = cfg_get("TOTK_DUMP_RT04");
+    const char *diffuse = cfg_get("TOTK_DUMP_RT09");
+    int timing = cfg_get("TOTK_RT03_TIMING") && cfg_bool("TOTK_RT03_TIMING");
+    int diffuse_startup = diffuse && *diffuse && !requested && !(shadow && *shadow) &&
+                          !(dynamic && *dynamic) && timing;
+    int startup_burst = (requested && !local_requested) || diffuse_startup;
     if (before_guest != startup_burst || (!before_guest && (rt05_burst || vk_rt07_local))) return;
     vk_rt06_ambient = ambient_requested;
-    if (before_guest && (!rt05_mode() ||
+    if (before_guest && ((!diffuse_startup && !rt05_mode()) ||
         (rt_config()->gpu && !strcmp(rt_config()->gpu, "null")) || !vk_init())) return;
     vk_rt07_local = local_requested;
     const char *d = cfg_get("TOTK_DUMP_DIR");
-    const char *shadow = cfg_get("TOTK_DUMP_RT03");
-    const char *dynamic = cfg_get("TOTK_DUMP_RT04");
-    rt05_burst = startup_burst;
+    rt05_burst = requested && !local_requested;
     if (rt05_burst) {
         vk_rt05_shadows = rt05_mode();
         if (!vk_rt05_shadows) return;
         const char *debug = cfg_get(vk_rt06_ambient ? "TOTK_RT06_DEBUG" : "TOTK_RT05_DEBUG");
         vk_rt05_debug = debug && !strcmp(debug, "1");
     }
-    const char *material = cfg_get("TOTK_DUMP_RT08");
+    const char *material = diffuse && *diffuse ? diffuse : cfg_get("TOTK_DUMP_RT08");
     int material_requested = material && *material && !requested && !(dynamic && *dynamic) && !(shadow && *shadow);
     const char *geometry = requested ? burst : dynamic && *dynamic ? dynamic :
                            shadow && *shadow ? shadow : material_requested ? material : cfg_get("TOTK_DUMP_RT02");
@@ -3414,12 +3424,16 @@ void vk_dump_init(int before_guest) {
         vk_rt08_capture = material_requested;
         const char *trace = material_requested ? cfg_get("TOTK_RT08_TRACE") : NULL;
         const char *reflections = material_requested ? cfg_get("TOTK_RT08_REFLECTIONS") : NULL;
-        vk_rt08_reflections = reflections && !strcmp(reflections, "1");
-        vk_rt08_trace = vk_rt08_reflections || (trace && !strcmp(trace, "1"));
-        rt04_steps = capture_times(geometry, rt04_times, rt04 && !requested ? sizeof rt04_times / sizeof *rt04_times : 1);
+        vk_rt09_diffuse = material_requested && diffuse && *diffuse;
+        vk_rt09_history_debug = vk_rt09_diffuse && cfg_get("TOTK_RT09_DEBUG") && cfg_bool("TOTK_RT09_DEBUG");
+        vk_rt08_screen = vk_rt09_diffuse || (reflections && !strcmp(reflections, "1"));
+        vk_rt08_trace = vk_rt08_screen || (trace && !strcmp(trace, "1"));
+        unsigned limit = rt04 && !requested ? sizeof rt04_times / sizeof *rt04_times :
+                         vk_rt09_history_debug && timing ? 2 : 1;
+        rt04_steps = capture_times(geometry, rt04_times, limit);
         if (!rt04_steps)
             rt_log("rt02 capture: specify 1 to 3600000 world milliseconds");
-        else if (rt04_steps > 1 && !(cfg_get("TOTK_RT03_TIMING") && cfg_bool("TOTK_RT03_TIMING")))
+        else if (rt04_steps > 1 && !timing)
             rt_log("rt04: multiple capture times require TOTK_RT03_TIMING=1");
         else if (!vk_scene_capture_supported()) rt_log("rt02 capture: unsupported game, device or replay settings");
         else if (!vk_scene_output_path(d, dir, sizeof dir, 1))
@@ -3427,10 +3441,10 @@ void vk_dump_init(int before_guest) {
         else {
             geometry_world_us = rt04_times[0];
             vk_rt04_capture = rt04 || vk_rt08_trace;
-            vk_rt04_tracking = rt04_steps > 1;
+            vk_rt04_tracking = !vk_rt09_diffuse && rt04_steps > 1;
+            if (vk_rt09_diffuse) rt09_windows = rt04_steps;
             if (requested) rt04_steps = RT05_FRAMES;
-            int timing = cfg_get("TOTK_RT03_TIMING") && cfg_bool("TOTK_RT03_TIMING");
-            if (vk_rt08_reflections && timing) rt04_steps = RT08_TIMING_FRAMES;
+            if (vk_rt08_screen && timing) rt04_steps = RT08_TIMING_FRAMES;
             const char *probe = rt04 && !requested && !timing ? cfg_get("TOTK_RT04_PROBE_INDICES") : NULL;
             if (probe && *probe) {
                 char *end;
@@ -3444,23 +3458,26 @@ void vk_dump_init(int before_guest) {
     }
     if ((requested || (dynamic && *dynamic) || (shadow && *shadow)) && !rt03_capture) return;
     if (material_requested && !geometry_world_us) {
-        vk_rt08_capture = vk_rt08_trace = vk_rt08_reflections = 0;
+        vk_rt08_capture = vk_rt08_trace = vk_rt08_screen = vk_rt09_diffuse = 0;
         return;
     }
     const char *e = cfg_get("TOTK_DUMP");
     dump_frame = geometry_world_us ? UINT64_MAX : e && *e ? strtoull(e, NULL, 10) : 0;
     if (!dump_frame) return;
-    if (requested || (rt03_capture && cfg_get("TOTK_RT03_TIMING") && cfg_bool("TOTK_RT03_TIMING"))) {
+    if (requested || (rt03_capture && timing)) {
         if (!rt03_shadows) return;
         if (vk_rt07_local) {
             vk_rt03_timing = 1;
             return;
         }
-        // RT05 and RT06 reserve their caster resources before guest startup.
-        uint64_t started = requested ? plat_now_ms() : 0;
+        uint64_t started = requested || diffuse_startup ? plat_now_ms() : 0;
         vk_rt03_timing = 1;
-        if (!vk_sun_shadow_prepare() || !vk_scene_capture_allocate(1)) {
-            rt_log("rt03: timing run could not reserve the shadow resources");
+        // Compile the RT09 compute pipelines before any timed frames. Defer its arenas until load.
+        int ready = diffuse_startup ? vk_rt09_prepare_pipelines() :
+                    vk_sun_shadow_prepare() && vk_scene_capture_allocate(1);
+        if (!ready) {
+            rt_log(diffuse_startup ? "rt09: diffuse pipelines unavailable, using native lighting" :
+                                     "rt03: timing run could not reserve the shadow resources");
             vk_sun_shadow_release();
             dump_frame = 0;
             geometry_world_us = 0;
@@ -3469,6 +3486,8 @@ void vk_dump_init(int before_guest) {
         }
         if (requested) rt_log("rt05: shadow resources ready before guest startup in %llu ms",
                               (unsigned long long)(plat_now_ms() - started));
+        if (diffuse_startup) rt_log("rt09: diffuse pipelines ready before guest startup in %llu ms",
+                                  (unsigned long long)(plat_now_ms() - started));
         return;
     }
     const char *lf = cfg_get("TOTK_DUMP_LOG");
@@ -3525,6 +3544,7 @@ void vk_dump_present(uint64_t frame) {
     if (geometry_world_us && dump_frame == UINT64_MAX) {
         int64_t world_us = frame_step_world_us();
         int64_t remaining = geometry_world_us - world_us;
+        int rt09_first_warm = 0;
         // RT07 avoids taking allocator headroom from the guest's title screen and first load.
         if (vk_rt07_local && !rt07_resources_ready && world_us > 0 && remaining <= 2000000) {
             uint64_t started = plat_now_ms();
@@ -3539,6 +3559,19 @@ void vk_dump_present(uint64_t frame) {
             rt_log("rt07: shadow resources ready at world %lld us in %llu ms", (long long)world_us,
                    (unsigned long long)(plat_now_ms() - started));
         }
+        if (vk_rt09_diffuse && vk_rt03_timing && !rt09_resources_ready && world_us > 0 && remaining <= 2000000) {
+            uint64_t started = plat_now_ms();
+            if (!vk_sun_shadow_prepare() || !vk_scene_capture_allocate(1)) {
+                rt_log("rt09: diffuse resources unavailable, using native lighting");
+                vk_sun_shadow_release();
+                dump_frame = geometry_world_us = 0;
+                vk_rt03_timing = 0;
+                return;
+            }
+            rt09_resources_ready = rt09_first_warm = 1;
+            rt_log("rt09: diffuse resources ready at world %lld us in %llu ms", (long long)world_us,
+                   (unsigned long long)(plat_now_ms() - started));
+        }
         if (world_us >= geometry_world_us) {
             if (rt04_previous_fence) {
                 // The cache is bounded to one allocation, so never overwrite an in-flight frame.
@@ -3550,9 +3583,11 @@ void vk_dump_present(uint64_t frame) {
             if (vk_rt03_timing) vk_dump_armed = 1;
         }
         // Warm capture variants near the requested scene, after unrelated load-time pipeline work.
-        vk_rt03_warm = vk_rt03_timing && world_us > 0 && remaining > 50000 && !(frame & 31) &&
-                       (!(rt05_burst || vk_rt07_local) ||
-                        (remaining <= 2000000 && (vk_rt07_local || rt05_mode()) && vk_scene_capture_supported()));
+        vk_rt03_warm = vk_rt03_timing && world_us > 0 && remaining > 50000 &&
+                       (rt09_first_warm || !(frame & 31)) &&
+                       (!(rt05_burst || vk_rt07_local || vk_rt09_diffuse) ||
+                        (remaining <= 2000000 && (vk_rt07_local || vk_rt09_diffuse || rt05_mode()) &&
+                         vk_scene_capture_supported()));
         if (rt05_burst && vk_rt03_warm) {
             static int reported;
             if (!reported) {
@@ -3568,8 +3603,11 @@ void vk_dump_present(uint64_t frame) {
     plat_mutex_unlock(&rec_lock);
     if (vk_rt03_timing) {
         vk_rt03_ready = vk_dump_armed = 0;
+        if (vk_rt09_history_debug && vk_sync_fence_wait(vk_sync_issued(), UINT64_MAX))
+            vk_rt09_save_history(dir, rt04_step + RT08_TIMING_FRAMES * rt09_window, frame);
         if (vk_rt07_local) rt07_present_points();
-        if ((rt05_burst || vk_rt07_local || vk_rt08_reflections) && ++rt04_step < rt04_steps) {
+        int next_frame = (rt05_burst || vk_rt07_local || vk_rt08_screen) && ++rt04_step < rt04_steps;
+        if (next_frame || rt09_window + 1 < rt09_windows) {
             // RT04 owns one host-written caster arena. Its last reader must retire before the next scene records.
             if (vk_sync_fence_wait(vk_sync_issued(), UINT64_MAX)) {
                 vk_scene_capture_reset();
@@ -3577,8 +3615,14 @@ void vk_dump_present(uint64_t frame) {
                 dump_frame = frame + 1;
                 rt03_frame = (typeof(rt03_frame)){0};
                 rt03_light = (typeof(rt03_light)){0};
-                if (vk_rt08_reflections) rt08_light = (typeof(rt08_light)){0};
-                vk_dump_armed = 1;
+                if (vk_rt08_screen) rt08_light = (typeof(rt08_light)){0};
+                if (next_frame) vk_dump_armed = 1;
+                else {
+                    geometry_world_us = rt04_times[++rt09_window];
+                    rt04_step = 0;
+                    dump_frame = UINT64_MAX;
+                    rt_log("rt09: history suspended until world %lld us", (long long)geometry_world_us);
+                }
                 return;
             }
         }

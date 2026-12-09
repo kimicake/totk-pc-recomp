@@ -8,16 +8,17 @@ layout(std430, binding = 12) buffer Diagnostics {
     uvec4 status[];
 } output_data;
 
-const ivec2 SIZE = ivec2(1600, 896);
 const float MAX_DISTANCE = 20.0;
 const uint BUILD_BOUNDS = 0x80000000u;
 const uint NO_DIAGNOSTICS = 0x40000000u;
 
+#ifndef RT09_WORK_BINDING
 layout(std430, binding = 13) buffer Work {
     uint count;
     uint covered_pixels;
     uint candidates[];
 } work;
+#endif
 
 shared vec3 minimum[32], maximum[32];
 
@@ -47,7 +48,7 @@ void bounds() {
     }
 }
 
-bool reaches_material(vec3 origin, vec3 direction) {
+bool reaches_material(vec3 origin, vec3 direction, float limit) {
     vec3 lo = output_data.lower.xyz, hi = output_data.upper.xyz;
     if (any(greaterThan(lo, hi))) return false;
     // Very small components contribute less than the bounds padding over the supported segment.
@@ -55,30 +56,15 @@ bool reaches_material(vec3 origin, vec3 direction) {
     vec3 a = (lo - origin) / d, b = (hi - origin) / d;
     vec3 first = min(a, b), last = max(a, b);
     float entry = max(.005, max(first.x, max(first.y, first.z)));
-    float exit = min(MAX_DISTANCE, min(last.x, min(last.y, last.z)));
+    float exit = min(limit, min(last.x, min(last.y, last.z)));
     return entry <= exit;
 }
 
-bool receiver(ivec2 pixel, out vec3 p, out vec3 n, out float roughness) {
-    if (texelFetch(classes, pixel, 0).r != 0) return false;
-    float linear = texelFetch(linear_depth, pixel, 0).r;
-    float raster = texelFetch(device_depth, pixel, 0).r;
-    float z = fma(linear, pc.projection.w - pc.projection.z, pc.projection.z);
-    float expected = .5 + .5 * (fma(-z, pc.clip_depth.x, pc.clip_depth.y) /
-                               fma(-z, pc.clip_depth.z, pc.clip_depth.w));
-    if (!(linear > 0 && raster > 0 && raster < 1 && z <= 64 && abs(raster - expected) <= 2e-7))
-        return false;
+#include "rt08_receiver.glsl"
 
-    vec4 pack = texelFetch(packed_normal, pixel, 0);
-    uint signs = uint(round(pack.b * 255));
-    vec2 xy = vec2((signs & 2u) != 0u ? pack.r : -pack.r, (signs & 1u) != 0u ? pack.g : -pack.g);
-    float radius2 = dot(xy, xy);
-    if (!(radius2 <= 1.0)) return false;
-    vec3 view_normal = vec3(2 * xy * sqrt(1 - radius2), 1 - 2 * radius2);
-    n = normalize(to_world(view_normal));
-    vec2 uv = (vec2(pixel) + .5) / vec2(SIZE);
-    p = to_world(vec3((uv * vec2(2, -2) + vec2(-1, 1)) * z / pc.projection.xy, -z));
-    roughness = float(uint(round(pack.a * 255)) & 252u) / 252.0;
+bool receiver(ivec2 pixel, out vec3 p, out vec3 n, out float roughness) {
+    if (!screen_receiver(pixel, pc.projection, pc.clip_depth, p, n, roughness)) return false;
+    p = to_world(p);
+    n = normalize(to_world(n));
     return true;
 }
-

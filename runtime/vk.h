@@ -83,7 +83,7 @@ const char *vk_caps_ray_query(VkCtx *c);
 void vk_caps_init(VkCtx *c);                          // after it: pretend limits, fallbacks, the boot report
 
 VkCtx *vk_ctx(void);                        // NULL until vk_init() succeeded
-void vk_dump_init(int before_guest);   // RT05 reserves during boot; other captures initialize on first submission.
+void vk_dump_init(int before_guest);   // Early timing preparation runs before the guest starts.
 int vk_init(void);                          // idempotent; 1 on success, 0 on failure (reason logged with rt_log)
 void vk_shutdown(void);
 int vk_selftest(void);                      // 0 on success

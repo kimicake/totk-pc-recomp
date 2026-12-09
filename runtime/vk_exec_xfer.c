@@ -558,7 +558,7 @@ static void copy_buffer_image(VkExec *ex, const p_copy_b2t *p, int to_image) {
     else vkCmdCopyImageToBuffer(ex->cb, s.img->image, VK_IMAGE_LAYOUT_GENERAL, m.buffer, 1, &c);
     ex->recorded++;
     if (to_image) {
-        if (vk_dump_armed && (vk_rt05_shadows || vk_rt07_local || vk_rt08_reflections))
+        if (vk_dump_armed && (vk_rt05_shadows || vk_rt07_local || vk_rt08_screen))
             vk_dump_lighting_image_write(ex, s.img, c.imageSubresource.mipLevel, c.imageSubresource.baseArrayLayer);
         vk_texture_gpu_written(p->tex);
     } else vk_mem_gpu_wrote(&m, size), note_gpu_write(ex, p->src, size);
@@ -658,7 +658,7 @@ static void copy_t2t(VkExec *ex, const p_copy_t2t *p) {
                        linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
     ex->recorded++;
-    if (vk_dump_armed && (vk_rt05_shadows || vk_rt07_local || vk_rt08_reflections))
+    if (vk_dump_armed && (vk_rt05_shadows || vk_rt07_local || vk_rt08_screen))
         vk_dump_lighting_image_write(ex, d.img, dl.mipLevel, dl.baseArrayLayer);
     vk_texture_gpu_written(p->dst);
 }
@@ -836,7 +836,7 @@ static void clear_tex(VkExec *ex, const p_clear_tex *p) {
         vkCmdClearDepthStencilImage(ex->cb, img->image, VK_IMAGE_LAYOUT_GENERAL, &dv, 1, &rng);
     }
     ex->recorded++;
-    if (vk_dump_armed && (vk_rt05_shadows || vk_rt07_local || vk_rt08_reflections))
+    if (vk_dump_armed && (vk_rt05_shadows || vk_rt07_local || vk_rt08_screen))
         vk_dump_lighting_image_write(ex, img, rng.baseMipLevel, rng.baseArrayLayer);
     vk_texture_gpu_written(t);
 }

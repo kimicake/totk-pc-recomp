@@ -85,7 +85,7 @@ typedef struct {
     VkRect2D scissor;
 } VkExec;
 VkRect2D vk_exec_scissor(const VkExec *ex) {return ex->scissor;}
-static int vk_rt04_capture = 1, vk_rt08_capture, vk_rt08_trace, vk_rt08_reflections;
+static int vk_rt04_capture = 1, vk_rt08_capture, vk_rt08_trace, vk_rt08_screen;
 static struct {int uv_supported;} capture = {1};
 '''
     cases = '''

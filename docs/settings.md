@@ -97,6 +97,7 @@ for the verified warm point-light family. See the [RT07 stage](ray-tracing/stage
 
 `TOTK_DUMP_RT08=<world milliseconds>` captures material varyings and the bound inputs of eligible opaque draws.
 Set TOTK_RT08_TRACE=1 to evaluate supported hits in that capture, or TOTK_RT08_REFLECTIONS=1 to trace opaque reflections.
+`TOTK_DUMP_RT09=<world milliseconds>` requests a bounded diffuse-light capture on the same sequential replay setup.
 See [RT08 material diagnostics](ray-tracing/stages/RT08-reflections.md#material-diagnostics).
 
 

@@ -130,7 +130,7 @@ static int dynamic_depth_draw(const VkPipeState *state) {
 
 static int rt08_material_shader(const VkExec *ex, uint64_t vs, uint64_t fs) {
     VkRect2D coverage = vk_exec_scissor(ex);
-    return camera_pass(ex) && (vs == SKINNED_CAMERA_VS || (vk_rt08_reflections && vs == RIGID_VS)) && fs == 0xd943a4f396b5e2f2ull &&
+    return camera_pass(ex) && (vs == SKINNED_CAMERA_VS || (vk_rt08_screen && vs == RIGID_VS)) && fs == 0xd943a4f396b5e2f2ull &&
            ex->pass_ncolor >= 4 && ex->color[1].format == VK_FORMAT_R8G8B8A8_SRGB &&
            ex->color[3].format == VK_FORMAT_R8G8B8A8_UNORM && dynamic_depth_draw(&ex->pipe) &&
            !coverage.offset.x && !coverage.offset.y && coverage.extent.width == ex->pass_w &&
@@ -414,7 +414,7 @@ static int rt08_material_current(const SceneDraw *draw) {
         draw->material[1].format != VK_FORMAT_BC4_UNORM_BLOCK ||
         (draw->material[0].swizzle & 0x00ffffffu) != 0x00040302u)
         return 0;
-    int textured = draw->shader == RIGID_VS && vk_rt08_reflections;
+    int textured = draw->shader == RIGID_VS && vk_rt08_screen;
     if (textured) {
         if (draw->material[1].swizzle != 0x02020202u || draw->material[2].format != VK_FORMAT_BC5_UNORM_BLOCK ||
             draw->material[2].swizzle != 0x01010302u)
@@ -604,7 +604,7 @@ VkImageView vk_scene_capture_sun(VkExec *ex, const float *c4, const VkTexImage *
                 continue;
             }
         }
-        if (vk_rt08_reflections && lighting && !pose && !d->layer) {
+        if (vk_rt08_screen && lighting && !pose && !d->layer) {
             const SceneDraw *camera = matched_position(d, c4, RIGID_VS);
             if (camera && rt08_material_current(camera)) pose = camera;
         }

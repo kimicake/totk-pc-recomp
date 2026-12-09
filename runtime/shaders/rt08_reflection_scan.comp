@@ -48,7 +48,7 @@ void main() {
     uint samples = roughness == 0 ? 1 : 4;
     for (uint j = 0; j < samples; ++j) {
         vec3 direction = reflection_sample(reflection, roughness, j);
-        if (dot(direction, n) > .01 && reaches_material(origin, direction)) mask |= 1u << j;
+        if (dot(direction, n) > .01 && reaches_material(origin, direction, MAX_DISTANCE)) mask |= 1u << j;
     }
     if (mask == 0) return;
 

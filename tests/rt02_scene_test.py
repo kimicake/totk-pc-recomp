@@ -273,9 +273,9 @@ int main(void) {
         replay = (ROOT / 'runtime' / 'vk_exec.c').read_text()
         self.assertIn('vk_dump_init(0)', replay)
         present = dump.index('static void rt03_timing_complete(')
-        timing_start = dump.index('    if (requested || (rt03_capture && cfg_get("TOTK_RT03_TIMING")', init)
+        timing_start = dump.index('    if (requested || (rt03_capture && timing)) {', init)
         timing_end = dump.index('    const char *lf =', timing_start)
-        arm_timing = ('static void arm_timing(void) {\n'
+        arm_timing = ('static void arm_timing(int diffuse_startup, int timing) {\n'
                       '    int requested = rt05_burst || vk_rt07_local;\n' + dump[timing_start:timing_end] + '}\n')
         declarations = """
 #include <assert.h>
@@ -288,22 +288,32 @@ static int64_t geometry_world_us = 6000000, rt04_times[8];
 static unsigned rt04_step, rt04_steps;
 static uint64_t rt04_previous_fence, issued, done;
 static int vk_rt04_tracking, resets, rt05_burst, vk_rt05_shadows, vk_rt06_ambient, vk_rt07_local, mode;
-static int vk_rt08_reflections, vk_rt08_trace;
+static int vk_rt08_screen, vk_rt08_trace, vk_rt09_diffuse;
+static unsigned rt09_window, rt09_windows;
+enum { RT08_TIMING_FRAMES = 16 };
 static int rt05_mode(void) { return vk_rt06_ambient ? 1 : mode; }
 #include <string.h>
-static const char *request, *ambient_request, *local_request;
+static const char *request, *ambient_request, *local_request, *diffuse_request, *timing_request;
 static struct { const char *gpu; } config;
 #define rt_config() (&config)
-static int routed, device_starts, boot_setup, fail_arena, fail_sun, releases, rt07_resources_ready;
+static int routed, device_starts, boot_setup, fail_arena, fail_sun, releases;
+static int rt07_resources_ready, rt09_resources_ready, diffuse_pipeline_prepares;
+static int vk_rt09_prepare_pipelines(void) { diffuse_pipeline_prepares++; return !fail_sun; }
 static uint64_t plat_now_ms(void) { return 0; }
 static int vk_init(void) { device_starts++; return 1; }
 static const char *cfg_get(const char *name) {
     if (!strcmp(name, "TOTK_DUMP_RT05")) return request;
     if (!strcmp(name, "TOTK_DUMP_RT06")) return ambient_request;
     if (!strcmp(name, "TOTK_DUMP_RT07")) return local_request;
-    return "1";
+    if (!strcmp(name, "TOTK_DUMP_RT09")) return diffuse_request;
+    if (!strcmp(name, "TOTK_RT03_TIMING")) return timing_request;
+    return NULL;
 }
-#define cfg_bool(name) 1
+static int cfg_bool(const char *name) {
+    const char *value = cfg_get(name);
+    assert(value);
+    return strcmp(value, "0") != 0;
+}
 static int vk_sync_fence_wait(uint64_t value, uint64_t timeout) {
     assert(value == issued && timeout == UINT64_MAX); done = value; return 1;
 }
@@ -337,6 +347,10 @@ static void plat_mutex_unlock(int *lock) { (void)lock; }
 static void vk_sync_finish(void) { drains++; }
 static void vk_scene_capture_finish(const char *out) { (void)out; }
 static void vk_rt08_save_hits(const char *out) { (void)out; }
+static int vk_rt09_history_debug;
+static void vk_rt09_save_history(const char *out, unsigned step, uint64_t frame) {
+    (void)out; (void)step; (void)frame;
+}
 static int close_file(FILE *file) { (void)file; return 0; }
 #define fclose close_file
 """
@@ -403,18 +417,18 @@ int main(void) {
     vk_rt03_timing = 0;
     boot_setup = 1;
     fail_sun = 1;
-    arm_timing();
+    arm_timing(0, 1);
     assert(!dump_frame && !geometry_world_us);
     dump_frame = UINT64_MAX;
     geometry_world_us = 26000000;
     fail_sun = 0; fail_arena = 1;
-    arm_timing();
+    arm_timing(0, 1);
     assert(!dump_frame && !geometry_world_us && !vk_rt03_timing && releases == 2);
     dump_frame = UINT64_MAX;
     geometry_world_us = 26000000;
     fail_arena = 0;
     int before = allocations, previous_sun = sun_prepares;
-    arm_timing();
+    arm_timing(0, 1);
     assert(vk_rt03_timing && sun_prepares == previous_sun + 1 && allocations == before + 1);
     boot_setup = 0;
     dump_frame = UINT64_MAX;
@@ -484,7 +498,7 @@ int main(void) {
     vk_rt03_timing = 0;
     before = allocations;
     previous_sun = sun_prepares;
-    arm_timing();
+    arm_timing(0, 1);
     assert(vk_rt03_timing && sun_prepares == previous_sun && allocations == before);
     mock_world = -2;
     vk_dump_present(32);
@@ -505,7 +519,7 @@ int main(void) {
     assert(releases == 3 && !rt07_resources_ready);
 
     fail_arena = finished = geometry_started = 0;
-    rt03_capture = rt03_shadows = vk_rt08_reflections = vk_rt08_trace = 1;
+    rt03_capture = rt03_shadows = vk_rt08_screen = vk_rt08_trace = 1;
     mock_world = geometry_world_us = 17000000;
     dump_frame = UINT64_MAX;
     rt04_step = 0;
@@ -513,7 +527,7 @@ int main(void) {
     issued = 41;
     done = issued - 1;
     before = resets;
-    arm_timing();
+    arm_timing(0, 1);
     assert(vk_rt03_timing);
     vk_dump_present(100);
     assert(dump_frame == 101 && vk_dump_armed);
@@ -523,6 +537,46 @@ int main(void) {
     assert(rt04_step == 1 && dump_frame == 102 && vk_dump_armed);
     vk_dump_present(102);
     assert(rt04_step == 2 && !vk_rt03_timing && !vk_dump_armed);
+
+    local_request = NULL;
+    diffuse_request = "17000";
+    int previous_routes = routed, previous_devices = device_starts;
+    route(1);
+    route(0); // Timing absent: one-shot capture is armed by the first submission.
+    assert(routed == previous_routes + 1 && device_starts == previous_devices);
+    timing_request = "1";
+    route(0);
+    assert(routed == previous_routes + 1 && device_starts == previous_devices);
+    route(1);
+    assert(routed == previous_routes + 2 && device_starts == previous_devices + 1);
+
+    vk_rt09_diffuse = 1;
+    dump_frame = UINT64_MAX;
+    geometry_world_us = 17000000;
+    before = allocations;
+    previous_sun = sun_prepares;
+    arm_timing(1, 1);
+    assert(vk_rt03_timing && diffuse_pipeline_prepares == 1);
+    assert(sun_prepares == previous_sun && allocations == before);
+    mock_world = -2;
+    vk_dump_present(64);
+    assert(!vk_rt03_warm && !rt09_resources_ready && allocations == before);
+    mock_world = 14999999;
+    vk_dump_present(96);
+    assert(!vk_rt03_warm && !rt09_resources_ready && allocations == before);
+    mock_world = 15000000;
+    vk_dump_present(103); // Warm the first eligible frame regardless of the recurring cadence.
+    assert(vk_rt03_warm && rt09_resources_ready && allocations == before + 1);
+    assert(sun_prepares == previous_sun + 1);
+    vk_dump_present(104);
+    assert(!vk_rt03_warm && allocations == before + 1);
+
+    rt09_resources_ready = 0;
+    fail_arena = 1;
+    int previous_releases = releases;
+    vk_dump_present(105);
+    assert(!vk_rt03_timing && !dump_frame && !geometry_world_us);
+    assert(releases == previous_releases + 1 && !rt09_resources_ready);
 
     return 0;
 }

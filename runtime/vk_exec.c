@@ -939,7 +939,7 @@ static void clear_attachment(VkExec *ex, const VkClearAttachment *a) {
     VkClearRect cr = {vk_exec_scissor(ex), 0, ex->pass_layers};
     if (!cr.rect.extent.width || !cr.rect.extent.height) return;
     vkCmdClearAttachments(ex->cb, 1, a, 1, &cr);
-    if (vk_dump_armed && (vk_rt05_shadows || vk_rt07_local || vk_rt08_reflections)) {
+    if (vk_dump_armed && (vk_rt05_shadows || vk_rt07_local || vk_rt08_screen)) {
         const VkExecTarget *t = a->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT ? &ex->color[a->colorAttachment] : &ex->depth;
         vk_dump_lighting_image_write(ex, t->img, t->level, t->base_layer);
     }
@@ -969,7 +969,7 @@ static void clear_color(VkExec *ex, const p_clear_color *c) {
         vk_exec_barrier(ex);
         VkImageSubresourceRange r = {VK_IMAGE_ASPECT_COLOR_BIT, t->level, 1, t->base_layer, t->layers};
         vkCmdClearColorImage(ex->cb, t->image, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &r);
-        if (vk_dump_armed && (vk_rt05_shadows || vk_rt07_local || vk_rt08_reflections))
+        if (vk_dump_armed && (vk_rt05_shadows || vk_rt07_local || vk_rt08_screen))
             vk_dump_lighting_image_write(ex, t->img, t->level, t->base_layer);
         ex->recorded++;
         vk_texture_gpu_written(t->tex);
@@ -996,7 +996,7 @@ static void clear_ds(VkExec *ex, const p_clear_ds *c) {
         vk_exec_barrier(ex);
         VkImageSubresourceRange r = {asp, t->level, 1, t->base_layer, t->layers};
         vkCmdClearDepthStencilImage(ex->cb, t->image, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r);
-        if (vk_dump_armed && (vk_rt05_shadows || vk_rt07_local || vk_rt08_reflections))
+        if (vk_dump_armed && (vk_rt05_shadows || vk_rt07_local || vk_rt08_screen))
             vk_dump_lighting_image_write(ex, t->img, t->level, t->base_layer);
         ex->recorded++;
         vk_texture_gpu_written(t->tex);

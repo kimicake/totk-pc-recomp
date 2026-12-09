@@ -336,7 +336,7 @@ int vk_dump_geometry_active(void);
 uint32_t *vk_scene_xfb_spirv(const uint32_t *words, size_t count, size_t *patched_count);
 uint32_t *vk_scene_xfb_spirv_uv(const uint32_t *words, size_t count, size_t *patched_count);
 uint32_t *vk_scene_xfb_spirv_material(const uint32_t *words, size_t count, size_t *patched_count);
-extern int vk_rt08_capture, vk_rt08_trace, vk_rt08_reflections;
+extern int vk_rt08_capture, vk_rt08_trace, vk_rt08_screen, vk_rt09_diffuse, vk_rt09_history_debug;
 int vk_scene_capture_supported(void);
 int vk_scene_capture_allocate(int sun_shadow);
 const GfxShader *vk_scene_capture_shader(const VkExec *ex, const GfxShader *vs, const GfxShader *fs);
@@ -385,11 +385,16 @@ typedef struct {
     uint32_t first, count, feedback_first;
 } VkRt08Material;
 void vk_rt08_save_hits(const char *directory);
+void vk_rt09_save_history(const char *directory, unsigned step, uint64_t present);
 uint32_t *vk_rt08_reflection_spirv(const uint32_t *source, size_t words, size_t *written);
+uint32_t *vk_rt09_diffuse_spirv(const uint32_t *source, size_t words, size_t *written, int proof);
+int vk_rt09_fragment_proof(void);
+void vk_rt09_composite_end(VkExec *ex);
 VkDescriptorBufferInfo vk_rt08_pixel_binding(void);
 const GfxShader *vk_rt08_reflection_shader(VkExec *ex, const VkPipeState *state,
                                            const p_draw_idx *packet, VkViewport viewport);
 int vk_rt08_reflection_bound(VkExec *ex);
+int vk_rt09_prepare_pipelines(void);
 int vk_sun_shadow_prepare(void);
 extern int vk_rt07_local;
 uint32_t *vk_rt07_light_spirv(const uint32_t *source, size_t words, uint16_t binding, size_t *result_words);
