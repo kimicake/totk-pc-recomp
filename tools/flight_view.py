@@ -7,6 +7,7 @@ The sheet goes to <dump>/contact.png (--out to change): --span frames each side 
 the worst frame boxed red, frames over 1.5x the median interval orange.
 """
 import argparse
+import math
 import re
 import statistics
 import sys
@@ -24,15 +25,27 @@ SHORT = {'interval_ms': 'ms', 'pace_ms': 'pace', 'fence_ms': 'fence', 'drain_ms'
          'xlate_ms': 'xlate', 'tex_ms': 'tex', 'astc_ms': 'astc'}
 
 
-def load(dump):
+def load(dump, *, strict=False):
     lines = (dump / 'frames.tsv').read_text(encoding='utf-8').splitlines()
     head = lines[0] if lines and lines[0].startswith('#') else ''
     rows = [ln.split('\t') for ln in lines if ln and not ln.startswith('#')]
     cols = rows[0]
+    expected = {'frame', 't_ms', 'interval_ms', 'thumb', *BLOCKED, *RARE, *LEVEL}
+    if strict and (set(cols) != expected or len(cols) != len(expected) or cols[:3] != ['frame', 't_ms', 'interval_ms']):
+        raise ValueError(f'Invalid flight columns in {dump}')
     frames = []
     for r in rows[1:]:
+        if strict and (len(r) != len(cols) or not r[0].isascii() or not r[0].isdigit()):
+            raise ValueError(f'Invalid flight row in {dump}: frame {r[0]}')
         d = {c: float(v) for c, v in zip(cols, r)}
-        d['frame'] = int(d['frame'])
+        if strict and any(not math.isfinite(v) or v < 0 for v in d.values()):
+            raise ValueError(f'Invalid flight value in {dump}: frame {r[0]}')
+        d['frame'] = int(r[0]) if strict else int(d['frame'])
+        if strict and frames and d['frame'] == frames[-1]['frame'] + 1:
+            elapsed = d['t_ms'] - frames[-1]['t_ms']
+            # The timestamps print to 0.1 ms and the recorded interval to 0.01 ms.
+            if elapsed < 0 or abs(elapsed - d['interval_ms']) > 0.11:
+                raise ValueError(f'Invalid flight interval in {dump}: frame {d["frame"]}')
         frames.append(d)
     return head, cols, frames
 

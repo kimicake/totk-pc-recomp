@@ -19,6 +19,12 @@
 #include "ray_scene_spv.h"
 #include "rt08_hit_spv.h"
 #include "rt09_fixture_spv.h"
+#include "rt10_fixture_spv.h"
+#include "rt10_thin_fixture_spv.h"
+#include "rt10_water_spv.h"
+#include "rt10_water_scan_spv.h"
+#include "rt10_water_color_spv.h"
+#include "rt10_glass_spv.h"
 #include "rt09_diffuse_spv.h"
 #include "rt09_reconstruct_spv.h"
 #include "rt08_scene_spv.h"
@@ -57,7 +63,13 @@ typedef struct {
 } RayStructure;
 
 typedef struct {
+    const uint32_t *code;
+    size_t bytes, ray_size, hit_size;
+} RayFixture;
+
+typedef struct {
     VkCtx *ctx;
+    const RayFixture *fixture;
     PFN_vkGetAccelerationStructureBuildSizesKHR sizes;
     PFN_vkCreateAccelerationStructureKHR create;
     PFN_vkGetAccelerationStructureDeviceAddressKHR address;
@@ -208,7 +220,10 @@ static int ray_pipeline(RayProbe *p, const Rt08Bindings *hit) {
     VkShaderModuleCreateInfo sm = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
         .codeSize = hit ? sizeof rt08_hit_spv : scene ? sizeof ray_scene_spv : sizeof ray_query_spv,
         .pCode = hit ? rt08_hit_spv : scene ? ray_scene_spv : ray_query_spv};
-    if (hit && hit->diffuse) {
+    if (p->fixture) {
+        sm.codeSize = p->fixture->bytes;
+        sm.pCode = p->fixture->code;
+    } else if (hit && hit->diffuse) {
         sm.codeSize = sizeof rt09_fixture_spv;
         sm.pCode = rt09_fixture_spv;
     }
@@ -465,8 +480,8 @@ typedef struct {
 
 static int scene_prepare(RayProbe *p, SceneBuild *scene, uint32_t triangles, uint32_t rays,
                          const Rt08Bindings *hit) {
-    scene->request_size = hit ? sizeof(Rt08Request) : sizeof(SceneRay);
-    scene->hit_size = hit ? sizeof(Rt08Hit) : sizeof(RayHit);
+    scene->request_size = p->fixture ? p->fixture->ray_size : hit ? sizeof(Rt08Request) : sizeof(SceneRay);
+    scene->hit_size = p->fixture ? p->fixture->hit_size : hit ? sizeof(Rt08Hit) : sizeof(RayHit);
     scene->material = 0;
     VkCtx *c = p->ctx;
     VkPhysicalDeviceAccelerationStructurePropertiesKHR as = {
@@ -1048,6 +1063,166 @@ static int probe_hit(int diffuse) {
 int probe_rt08_hit(void) { return probe_hit(0); }
 int probe_rt09_gi(void) { return probe_hit(1); }
 
+typedef struct {
+    RayHit reflected, transmitted;
+    float optics[4];
+} WaterFixtureHit;
+
+_Static_assert(sizeof(WaterFixtureHit) == 32 && offsetof(WaterFixtureHit, optics) == 16,
+               "RT10 fixture output layout");
+
+static int water_fixture(RayProbe *p) {
+    static const float markers[][2] = {
+        {.7500f, 1}, {.5041f, -1}, {11.3333f, 1}, {11.5006f, -2},
+        {21.3333f, -1}, {30, -.5f}, {30, 1}, {50.2031f, 1}, {49.9749f, -1},
+    };
+    static const SceneRay samples[] = {
+        {{0, 0, 0, 0}, {.6f, -.8f, 0, 4}},
+        {{10, 0, 0, 0}, {.8f, -.6f, 0, 4}},
+        {{20, 0, 0, 0}, {.8f, .6f, 0, 4}},
+        {{30, 0, 0, 0}, {0, 1, 0, 4}},
+        {{40, 0, 0, .5f}, {.6f, -.8f, 0, 4}},
+        {{0, 0, 0, 0}, {.6f, -.8f, 0, .5f}},
+        {{50, 0, 0, .1f}, {0, -1, 0, 4}},
+    };
+    // The markers are narrow enough to miss an unrefracted ray. Distances and
+    // Fresnel weights follow the planar intersections and Snell's law.
+    static const struct {
+        RayHit reflected, transmitted;
+        float fresnel, underwater;
+    } expected[] = {
+        {{0, 1.250000f}, {1, 1.119856f}, .0231475f, 1.119856f},
+        {{2, 1.666667f}, {3, 2.500352f}, .0391496f, 2.500352f},
+        {{4, 1.666667f}, {UINT32_MAX, -1}, 1, 1.666667f},
+        {{5, .5f}, {6, 1}, .0203732f, .5f},
+        {{UINT32_MAX, -1}, {UINT32_MAX, -1}, -1, 0},
+        {{UINT32_MAX, -1}, {UINT32_MAX, -1}, .0231475f, 0},
+        {{7, 1.020408f}, {8, 1.000315f}, .0203743f, 1.000315f},
+    };
+    enum { TRIANGLES = sizeof markers / sizeof *markers, REQUESTS = sizeof samples / sizeof *samples };
+    _Static_assert(REQUESTS == sizeof expected / sizeof *expected, "one result per water request");
+    RayTriangle triangles[TRIANGLES];
+    for (unsigned i = 0; i < TRIANGLES; i++) {
+        float x = markers[i][0], y = markers[i][1];
+        triangles[i] = (RayTriangle){.vertex = {{x - .02f, y, -.02f}, {x + .02f, y, -.02f}, {x, y, .02f}}};
+    }
+    SceneBuild scene;
+    const VkTransformMatrixKHR identity = {.matrix = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
+    WaterFixtureHit result[REQUESTS];
+    if (!scene_prepare(p, &scene, TRIANGLES, REQUESTS, NULL) ||
+        !scene_step(p, &scene, triangles, TRIANGLES, identity, 1, samples, REQUESTS, result))
+        return 0;
+    int ok = 1;
+    for (unsigned i = 0; i < REQUESTS; i++) {
+        int correct = result[i].reflected.id == expected[i].reflected.id &&
+                      result[i].transmitted.id == expected[i].transmitted.id &&
+                      fabsf(result[i].reflected.distance - expected[i].reflected.distance) < 1e-4f &&
+                      fabsf(result[i].transmitted.distance - expected[i].transmitted.distance) < 1e-4f &&
+                      fabsf(result[i].optics[3] - expected[i].fresnel) < 1e-5f;
+        const float absorption[] = {.1f, .2f, .4f};
+        for (unsigned j = 0; j < 3; j++) {
+            float weight = expected[i].fresnel < 0 ? -1 : expf(-absorption[j] * expected[i].underwater);
+            correct &= fabsf(result[i].optics[j] - weight) < 1e-5f;
+        }
+        printf("probe-rt10-water: ray %u reflected %u at %.6f m, transmitted %u at %.6f m, Fresnel %.6f (%s)\n",
+               i, result[i].reflected.id, result[i].reflected.distance,
+               result[i].transmitted.id, result[i].transmitted.distance, result[i].optics[3],
+               correct ? "passed" : "FAILED");
+        ok &= correct;
+    }
+    return ok;
+}
+
+typedef struct {
+    float origin_thickness[4], incident_range[4];
+    uint32_t type[4];
+} ThinFixtureRequest;
+_Static_assert(sizeof(ThinFixtureRequest) == 48, "RT10 thin fixture request layout");
+
+static int thin_fixture(RayProbe *p) {
+    // Air on both sides of the .12 and .18 m sheets. The transmitted marker
+    // is narrower than its offset from the straight-through ray.
+    static const float markers[][2] = {
+        {.7500f, 1}, {.71237f, -1}, {11.3333f, -1}, {11.74015f, 1.4f},
+        {20.7500f, 1}, {20.71237f, -1}, {20.02619f, -.06f},
+    };
+    enum { THIN = 1, CUTOUT = 2, BLEND = 3 };
+    static const ThinFixtureRequest samples[] = {
+        {{0, 0, 0, .12f}, {.6f, -.8f, 0, 4}, {THIN}},
+        {{10, 0, 0, .18f}, {.8f, .6f, 0, 4}, {THIN}},
+        {{0, 0, 0, .12f}, {.6f, -.8f, 0, 4}, {CUTOUT}},
+        {{0, 0, 0, .12f}, {.6f, -.8f, 0, 4}, {BLEND}},
+        {{20, 0, 0, .12f}, {.6f, -.8f, 0, 4}, {THIN}},
+        {{0, 0, 0, 0}, {.6f, -.8f, 0, 4}, {THIN}},
+        {{0, 0, 0, .12f}, {.6f, -.8f, 0, 4}, {0}},
+    };
+    static const struct {
+        RayHit reflected, transmitted;
+        float fresnel, inside;
+    } expected[] = {
+        {{0, 1.25f}, {1, 1.10f}, .04389474f, .13093073f},
+        {{2, 1.666667f}, {3, 2.033333f}, .06452497f, .21278981f},
+        {{UINT32_MAX, -1}, {UINT32_MAX, -1}, -1, 0},
+        {{UINT32_MAX, -1}, {UINT32_MAX, -1}, -1, 0},
+        {{4, 1.25f}, {UINT32_MAX, -1}, .04389474f, .13093073f},
+        {{UINT32_MAX, -1}, {UINT32_MAX, -1}, -1, 0},
+        {{UINT32_MAX, -1}, {UINT32_MAX, -1}, -1, 0},
+    };
+    enum { TRIANGLES = sizeof markers / sizeof *markers, REQUESTS = sizeof samples / sizeof *samples };
+    _Static_assert(REQUESTS == sizeof expected / sizeof *expected, "one result per thin request");
+    RayTriangle triangles[TRIANGLES];
+    for (unsigned i = 0; i < TRIANGLES; i++) {
+        float x = markers[i][0], y = markers[i][1];
+        triangles[i] = (RayTriangle){.vertex = {{x - .012f, y, -.012f}, {x + .012f, y, -.012f}, {x, y, .012f}}};
+    }
+    SceneBuild scene;
+    const VkTransformMatrixKHR identity = {.matrix = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
+    WaterFixtureHit result[REQUESTS];
+    if (!scene_prepare(p, &scene, TRIANGLES, REQUESTS, NULL) ||
+        !scene_step(p, &scene, triangles, TRIANGLES, identity, 1, samples, REQUESTS, result))
+        return 0;
+    int ok = 1;
+    for (unsigned i = 0; i < REQUESTS; i++) {
+        float f = expected[i].fresnel;
+        int correct = result[i].reflected.id == expected[i].reflected.id &&
+                      result[i].transmitted.id == expected[i].transmitted.id &&
+                      fabsf(result[i].reflected.distance - expected[i].reflected.distance) < 1e-4f &&
+                      fabsf(result[i].transmitted.distance - expected[i].transmitted.distance) < 1e-4f &&
+                      fabsf(result[i].optics[3] - f) < 1e-5f;
+        const float absorption[] = {.1f, .2f, .4f};
+        for (unsigned j = 0; j < 3; j++) {
+            float t = f < 0 ? -1 : (1 - f) * (1 - f) * expf(-absorption[j] * expected[i].inside);
+            correct &= fabsf(result[i].optics[j] - t) < 1e-5f;
+        }
+        printf("probe-rt10-thin: ray %u reflected %u, transmitted %u at %.6f m, Fresnel %.6f (%s)\n",
+               i, result[i].reflected.id, result[i].transmitted.id, result[i].transmitted.distance,
+               result[i].optics[3], correct ? "passed" : "FAILED");
+        ok &= correct;
+    }
+    return ok;
+}
+
+static int probe_rt10_interface(int thin) {
+    if (!vk_init()) return 1;
+    VkCtx *c = vk_ctx();
+    const RayFixture fixture = thin ?
+        (RayFixture){rt10_thin_fixture_spv, sizeof rt10_thin_fixture_spv, sizeof(ThinFixtureRequest), sizeof(WaterFixtureHit)} :
+        (RayFixture){rt10_fixture_spv, sizeof rt10_fixture_spv, sizeof(SceneRay), sizeof(WaterFixtureHit)};
+    RayProbe p = {.ctx = c, .budget = 64u << 20, .fixture = &fixture};
+    int enabled = c->ray_scratch_alignment != 0;
+    int ok = !enabled || (thin ? thin_fixture(&p) : water_fixture(&p));
+    ray_release(&p);
+    vk_mem_shutdown();
+    vk_shutdown();
+    long errors = vk_validation_errors_total();
+    printf("probe-rt10-%s: %s (%u dispatches, %ld validation errors)\n",
+           thin ? "thin" : "water", !ok || errors ? "FAILED" : enabled ? "passed" : "skipped", p.dispatches, errors);
+    return !ok || errors;
+}
+
+int probe_rt10_water(void) { return probe_rt10_interface(0); }
+int probe_rt10_thin(void) { return probe_rt10_interface(1); }
+
 // ---- RT03 one-frame replay integration
 
 _Static_assert(sizeof(VkSunReceiverParams) == 100, "sun visibility push constants");
@@ -1072,11 +1247,14 @@ typedef struct {
 
 static struct {
     RayProbe scene;
-    SunPipeline casters, visibility, reconstruction, material, reflection_scan, diffuse_filter;
+    SunPipeline casters, visibility, reconstruction, material, reflection_scan, diffuse_filter, water_color;
     RayBuffer material_results, reflection_pixels, reflection_status, reflection_work, reflection_readback;
-    RayBuffer diffuse_pixels, diffuse_donors;
+    RayBuffer diffuse_pixels, diffuse_donors, wet_guide;
+    VkQueryPool wet_times;
+    uint64_t wet_time_mask;
+    int wet_timed;
     unsigned material_count;
-    int reflection_recorded;
+    int reflection_recorded, rt10_camera_pending, rt10_color_timed;
     VkQueryPool coverage;
     int coverage_pending, diffuse_proof_synced;
     RayBuffer history[2], contact_coverage;
@@ -1110,7 +1288,7 @@ _Static_assert(SUN_CASTER_OFFSET == 128 && sizeof(SunCasterDispatch) == 96, "sun
 
 static int sun_pipeline(SunPipeline *p, const VkDescriptorType *types, uint32_t count, uint32_t push_bytes,
                         const uint32_t *code, size_t bytes) {
-    VkDevice d = sunlight.scene.ctx->device;
+    VkDevice d = vk_ctx()->device;
     VkDescriptorSetLayoutBinding bindings[16];
     if (count > sizeof bindings / sizeof *bindings) return 0;
     for (uint32_t i = 0; i < count; i++)
@@ -1120,7 +1298,8 @@ static int sun_pipeline(SunPipeline *p, const VkDescriptorType *types, uint32_t 
     CREATE(p->set, vkCreateDescriptorSetLayout(d, &set, NULL, &p->set));
     VkPushConstantRange push = {VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes};
     VkPipelineLayoutCreateInfo layout = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = 1, .pSetLayouts = &p->set, .pushConstantRangeCount = 1, .pPushConstantRanges = &push};
+        .setLayoutCount = 1, .pSetLayouts = &p->set, .pushConstantRangeCount = push_bytes != 0,
+        .pPushConstantRanges = push_bytes ? &push : NULL};
     CREATE(p->layout, vkCreatePipelineLayout(d, &layout, NULL, &p->layout));
     VkShaderModule shader = VK_NULL_HANDLE;
     VkShaderModuleCreateInfo module = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = bytes, .pCode = code};
@@ -1251,7 +1430,11 @@ _Static_assert(sizeof(Rt08SceneParams) == 128, "RT08 material trace push constan
 #define RT08_PIXEL_BYTES ((VkDeviceSize)VK_RT08_PIXELS * 16)
 #define RT08_BUILD_BOUNDS UINT32_C(0x80000000)
 #define RT08_NO_DIAGNOSTICS UINT32_C(0x40000000)
-#define RT09_SCAN UINT32_C(0x20000000)
+#define RT_SCREEN_SCAN UINT32_C(0x20000000)
+#define RT10_CAMERA_DONOR UINT32_C(0x10000000)
+#define RT10_NATIVE_OPAQUE UINT32_C(0x08000000)
+#define RT10_OPAQUE_GUIDE_PLANE ((VkDeviceSize)800 * 448 * sizeof(uint32_t))
+#define RT10_OPAQUE_GUIDE_BYTES (4 * RT10_OPAQUE_GUIDE_PLANE + (VkDeviceSize)VK_RT08_PIXELS * sizeof(float))
 #define RT09_PIXELS (VK_RT08_PIXELS / 16)
 #define RT09_PIXEL_BYTES ((VkDeviceSize)RT09_PIXELS * 16)
 #define RT09_OUTPUT_HEADER 16u
@@ -1261,11 +1444,11 @@ _Static_assert(sizeof(Rt08SceneParams) == 128, "RT08 material trace push constan
 #define RT09_DONOR_BYTES ((VkDeviceSize)RT08_WORK_LIMIT * 8 * 32)
 
 static VkDeviceSize rt08_count_bytes(void) {
-    return (vk_rt09_diffuse ? 9u : 2u) * sizeof(uint32_t);
+    return (vk_rt09_diffuse ? 9u : vk_rt10_water ? 4u : 2u) * sizeof(uint32_t);
 }
 
 static VkDeviceSize rt08_work_bytes(void) {
-    return rt08_count_bytes() + RT08_WORK_LIMIT * sizeof(uint32_t);
+    return rt08_count_bytes() + RT08_WORK_LIMIT * (sizeof(uint32_t) + (vk_rt10_water ? 16u : 0u));
 }
 
 static const VkDescriptorType rt08_material_types[] = {
@@ -1300,8 +1483,14 @@ int vk_rt09_prepare_pipelines(void) {
 static int rt08_scene_prepare(RayProbe *p) {
     const VkBufferUsageFlags storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     const VmaAllocationCreateFlags readback = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
-    const unsigned count = sizeof rt08_material_types / sizeof *rt08_material_types - 1;
+    const unsigned count = sizeof rt08_material_types / sizeof *rt08_material_types - !vk_rt10_water;
     if (vk_rt09_diffuse && !vk_rt09_prepare_pipelines()) return 0;
+    if (vk_rt10_water) {
+        const VkDescriptorType types[] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                          VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+        if (!sun_pipeline(&sunlight.water_color, types, 4, sizeof(uint32_t), rt10_water_color_spv, sizeof rt10_water_color_spv))
+            return 0;
+    }
     if (vk_rt08_screen) {
         VkDeviceSize pixel_bytes = vk_rt09_diffuse ? RT09_PIXEL_BYTES : RT08_PIXEL_BYTES;
         uint32_t screen_pixels = vk_rt09_diffuse ? RT09_PIXELS : VK_RT08_PIXELS;
@@ -1310,22 +1499,28 @@ static int rt08_scene_prepare(RayProbe *p) {
         if (p->ctx->props.limits.maxStorageBufferRange < status_bytes ||
             p->ctx->props.limits.maxComputeWorkGroupCount[0] < (screen_pixels + 31) / 32)
             return 0;
-        CHECK(ray_buffer(p, &sunlight.reflection_pixels, pixel_bytes, storage, output_flags, 0));
-        CHECK(ray_buffer(p, &sunlight.reflection_status, status_bytes, storage, output_flags, 0));
+        VkBufferUsageFlags output_usage = storage | (vk_rt10_water ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : 0);
+        CHECK(ray_buffer(p, &sunlight.reflection_pixels, pixel_bytes, output_usage, output_flags, 0));
+        CHECK(ray_buffer(p, &sunlight.reflection_status, status_bytes, output_usage, output_flags, 0));
         CHECK(ray_buffer(p, &sunlight.reflection_work, rt08_work_bytes(),
                          storage | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                          output_flags, 0));
         if (vk_rt03_timing)
             CHECK(ray_buffer(p, &sunlight.reflection_readback, rt08_count_bytes(),
                              VK_BUFFER_USAGE_TRANSFER_DST_BIT, readback, 0));
-        if (!vk_rt09_diffuse && !sun_pipeline(&sunlight.reflection_scan, rt08_material_types, count, sizeof(Rt08SceneParams),
-                          rt08_reflection_scan_spv, sizeof rt08_reflection_scan_spv)) return 0;
+        if (!vk_rt09_diffuse) {
+            const uint32_t *scan = vk_rt10_water ? rt10_water_scan_spv : rt08_reflection_scan_spv;
+            size_t scan_bytes = vk_rt10_water ? sizeof rt10_water_scan_spv : sizeof rt08_reflection_scan_spv;
+            if (!sun_pipeline(&sunlight.reflection_scan, rt08_material_types, count, sizeof(Rt08SceneParams),
+                              scan, scan_bytes)) return 0;
+        }
     } else {
         CHECK(ray_buffer(p, &sunlight.material_results, VK_RT08_MAX_MATERIAL_TRIANGLES * sizeof(Rt08Hit), storage, readback, 0));
     }
     if (!vk_rt09_diffuse) {
-        const uint32_t *shader = vk_rt08_screen ? rt08_reflection_spv : rt08_scene_spv;
-        size_t bytes = vk_rt08_screen ? sizeof rt08_reflection_spv : sizeof rt08_scene_spv;
+        const uint32_t *shader = vk_rt10_water ? rt10_water_spv : vk_rt08_screen ? rt08_reflection_spv : rt08_scene_spv;
+        size_t bytes = vk_rt10_water ? sizeof rt10_water_spv :
+                       vk_rt08_screen ? sizeof rt08_reflection_spv : sizeof rt08_scene_spv;
         if (!sun_pipeline(&sunlight.material, rt08_material_types, count, sizeof(Rt08SceneParams), shader, bytes))
             return 0;
     } else {
@@ -1339,7 +1534,7 @@ static int rt08_scene_prepare(RayProbe *p) {
             .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = 1};
         CREATE(sunlight.coverage, vkCreateQueryPool(p->ctx->device, &query, NULL, &sunlight.coverage));
     }
-    scene_timestamps(p, vk_rt09_diffuse ? 5 : vk_rt08_screen ? 4 : 3);
+    scene_timestamps(p, vk_rt10_water ? 6 : vk_rt09_diffuse ? 5 : vk_rt08_screen ? 4 : 3);
     return 1;
 }
 
@@ -1644,19 +1839,20 @@ void vk_rt09_composite_end(VkExec *ex) {
     ex->recorded++;
 }
 
-static void rt08_copy_counts(RayProbe *p) {
+static void rt08_copy_counts(VkCommandBuffer cb) {
     if (!sunlight.reflection_readback.handle) return;
     const VkBufferCopy copy = {.size = rt08_count_bytes()};
-    ray_barrier(p->cb, COMPUTE, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
+    ray_barrier(cb, COMPUTE, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
                 VK_ACCESS_2_TRANSFER_READ_BIT);
-    vkCmdCopyBuffer(p->cb, sunlight.reflection_work.handle, sunlight.reflection_readback.handle, 1, &copy);
-    ray_barrier(p->cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+    vkCmdCopyBuffer(cb, sunlight.reflection_work.handle, sunlight.reflection_readback.handle, 1, &copy);
+    ray_barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
 }
 
 static void rt08_scene_record(RayProbe *p, const VkRt08Material *material, const VkSunReceiverParams *params,
                               const VkDescriptorBufferInfo *vertices, const VkDescriptorBufferInfo *feedback) {
-    Rt08SceneParams pc = {.mesh = {material->first, material->count, material->feedback_first, 0}};
+    Rt08SceneParams pc = {.mesh = {material->first, material->count, material->feedback_first,
+                                    material->camera_only ? RT10_CAMERA_DONOR : 0}};
     memcpy(pc.world_from_view, params->world_from_view, sizeof pc.world_from_view);
     memcpy(pc.sun_color, material->lighting->sunlight, sizeof pc.sun_color);
     memcpy(pc.projection, params->projection, sizeof pc.projection);
@@ -1681,6 +1877,14 @@ static void rt08_scene_record(RayProbe *p, const VkRt08Material *material, const
     const VkDescriptorBufferInfo donors = {sunlight.diffuse_donors.handle, 0, RT09_DONOR_BYTES};
     const VkDescriptorBufferInfo mode = {sunlight.mode.handle, 0, 4 * 16};
     const VkRt08Lighting *views = material->lighting;
+    VkDescriptorBufferInfo last = donors;
+    if (vk_rt10_water) {
+        last = diagnostic;
+        if (views->opaque_guide) {
+            last = (VkDescriptorBufferInfo){views->opaque_guide, 0, RT10_OPAQUE_GUIDE_BYTES};
+            pc.mesh[3] |= RT10_NATIVE_OPAQUE;
+        }
+    }
     const VkWriteDescriptorSet writes[] = {
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .pNext = &as, .dstBinding = 0, .descriptorCount = 1,
          .descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR},
@@ -1713,13 +1917,17 @@ static void rt08_scene_record(RayProbe *p, const VkRt08Material *material, const
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 14, .descriptorCount = 1,
          .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &material->parameters},
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 15, .descriptorCount = 1,
-         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &donors}};
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &last}};
     ray_barrier(p->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, COMPUTE,
                 AS_READ | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
-    unsigned bindings = vk_rt08_screen ? sizeof writes / sizeof *writes - !vk_rt09_diffuse : 8;
+    unsigned bindings = vk_rt08_screen ? sizeof writes / sizeof *writes - !(vk_rt09_diffuse || vk_rt10_water) : 8;
     if (vk_rt08_screen) {
         if (vk_rt03_timing && !vk_rt09_diffuse) pc.mesh[3] |= RT08_NO_DIAGNOSTICS;
         vkCmdFillBuffer(p->cb, work.buffer, 0, rt08_count_bytes(), 0);
+        if (vk_rt10_water) {
+            vkCmdFillBuffer(p->cb, results.buffer, 0, results.range, 0);
+            if (diagnostic.range > 32) vkCmdFillBuffer(p->cb, diagnostic.buffer, 32, diagnostic.range - 32, 0);
+        }
         const SunPipeline *scan = vk_rt09_diffuse ? &sunlight.material : &sunlight.reflection_scan;
         vkCmdBindPipeline(p->cb, VK_PIPELINE_BIND_POINT_COMPUTE, scan->pipe);
         sunlight.push(p->cb, VK_PIPELINE_BIND_POINT_COMPUTE, scan->layout, 0, bindings, writes);
@@ -1730,11 +1938,11 @@ static void rt08_scene_record(RayProbe *p, const VkRt08Material *material, const
                     VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT, COMPUTE,
                     VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
         pc.mesh[3] &= ~RT08_BUILD_BOUNDS;
-        if (vk_rt09_diffuse) pc.mesh[3] |= RT09_SCAN;
+        if (vk_rt09_diffuse) pc.mesh[3] |= RT_SCREEN_SCAN;
         vkCmdPushConstants(p->cb, scan->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
         unsigned pixels = vk_rt09_diffuse ? RT09_PIXELS : VK_RT08_PIXELS;
         vkCmdDispatch(p->cb, (pixels + 31) / 32, 1, 1);
-        pc.mesh[3] &= ~RT09_SCAN;
+        pc.mesh[3] &= ~RT_SCREEN_SCAN;
         if (p->timestamps) vkCmdWriteTimestamp2(p->cb, COMPUTE, p->timestamps, 3);
         ray_barrier(p->cb, COMPUTE, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, COMPUTE,
                     VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
@@ -1746,12 +1954,14 @@ static void rt08_scene_record(RayProbe *p, const VkRt08Material *material, const
     vkCmdPushConstants(p->cb, sunlight.material.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
     unsigned requests = vk_rt08_screen ? RT08_WORK_LIMIT : material->count;
     vkCmdDispatch(p->cb, (requests + 31) / 32, 1, 1);
-    ray_barrier(p->cb, COMPUTE, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+    ray_barrier(p->cb, COMPUTE | (vk_rt10_water ? VK_PIPELINE_STAGE_2_CLEAR_BIT : 0),
+                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | (vk_rt10_water ? VK_ACCESS_2_TRANSFER_WRITE_BIT : 0),
                 VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                 VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
     if (vk_rt08_screen) {
-        if (!vk_rt09_diffuse) rt08_copy_counts(p);
         sunlight.reflection_recorded = 1;
+        sunlight.rt10_camera_pending = vk_rt10_water && material->camera_only;
+        if (!vk_rt09_diffuse && !sunlight.rt10_camera_pending) rt08_copy_counts(p->cb);
     } else sunlight.material_count = material->count;
 }
 
@@ -1809,14 +2019,50 @@ static void rt09_reconstruct(RayProbe *p, const SunFrame *now, const VkRt08Light
     sunlight.next_history ^= 1;
 }
 
+int vk_rt10_transport_ready(void) { return sunlight.reflection_recorded; }
+int vk_rt10_camera_pending(void) { return sunlight.rt10_camera_pending; }
+
+void vk_rt10_resolve_color(VkExec *ex, VkImageView view, VkSampler sampler, uint32_t classes) {
+    VkDescriptorBufferInfo pixels = {sunlight.reflection_pixels.handle, 0, RT08_PIXEL_BYTES};
+    VkDescriptorBufferInfo work = {sunlight.reflection_work.handle, 0, rt08_work_bytes()};
+    VkDescriptorImageInfo source = {sampler, view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorBufferInfo status = {sunlight.reflection_status.handle, 0, vk_rt03_timing ? 32 : RT08_PIXEL_BYTES + 32};
+    const VkWriteDescriptorSet writes[] = {
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &pixels},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &work},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &source},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &status}};
+    rec_drain();
+    const SunPipeline *pass = &sunlight.water_color;
+    VkQueryPool times = sunlight.scene.timestamps;
+    if (times) vkCmdWriteTimestamp2(ex->cb, COMPUTE, times, 4);
+    vkCmdBindPipeline(ex->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pass->pipe);
+    sunlight.push(ex->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pass->layout, 0, 4, writes);
+    vkCmdPushConstants(ex->cb, pass->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof classes, &classes);
+    vkCmdDispatch(ex->cb, (RT08_WORK_LIMIT + 31) / 32, 1, 1);
+    ray_barrier(ex->cb, COMPUTE, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+    if (times) vkCmdWriteTimestamp2(ex->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, times, 5);
+    sunlight.rt10_camera_pending = 0;
+    sunlight.rt10_color_timed = times != VK_NULL_HANDLE;
+    rt08_copy_counts(ex->cb);
+    ex->recorded += 5 + 2 * sunlight.rt10_color_timed + 3 * (sunlight.reflection_readback.handle != VK_NULL_HANDLE);
+    vk_exec_draw_new_cb(ex);
+}
+
 VkDescriptorBufferInfo vk_rt08_pixel_binding(void) {
-    if (!sunlight.reflection_recorded) return (VkDescriptorBufferInfo){0};
+    if (!sunlight.reflection_recorded || sunlight.rt10_camera_pending) return (VkDescriptorBufferInfo){0};
     VkBuffer image = vk_rt09_diffuse ? sunlight.diffuse_pixels.handle : sunlight.reflection_pixels.handle;
     return (VkDescriptorBufferInfo){image, 0, vk_rt09_diffuse ? RT09_OUTPUT_BYTES : RT08_PIXEL_BYTES};
 }
 
 static void rt08_write_reflection(const char *directory, const RayBuffer *buffer, size_t offset, size_t bytes, const char *name) {
-    VmaAllocator vma = sunlight.scene.ctx->vma;
+    VmaAllocator vma = vk_ctx()->vma;
     void *mapped;
     if (vmaMapMemory(vma, buffer->allocation, &mapped) != VK_SUCCESS) {
         rt_log("rt08: could not map %s", name);
@@ -1834,13 +2080,194 @@ static void rt08_write_reflection(const char *directory, const RayBuffer *buffer
     rt_log("rt08: %s %s", name, ok ? "written" : "failed");
 }
 
+static struct {
+    SunPipeline pipeline;
+    RayBuffer depth, mask;
+    VkSampler sampler, nearest;
+    PFN_vkCmdPushDescriptorSetKHR push;
+    VkQueryPool timestamps;
+    uint64_t timestamp_mask;
+    int tried, ready, recorded, timed;
+} rt10_glass;
+
+#define RT10_GLASS_BYTES (VK_RT08_WIDTH * VK_RT08_HEIGHT * sizeof(uint32_t))
+#define RT10_GLASS_PATH_BYTES (13 * RT10_GLASS_BYTES)
+
+int vk_rt10_prepare_glass(void) {
+    if (rt10_glass.tried) return rt10_glass.ready;
+    VkCtx *ctx = vk_ctx();
+    rt10_glass.tried = 1;
+    VkPhysicalDeviceSubgroupProperties subgroup = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+    VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &subgroup};
+    vkGetPhysicalDeviceProperties2(ctx->phys, &props);
+    if (!(subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) ||
+        !(subgroup.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT))
+        return 0;
+    static const VkDescriptorType bindings[] = {
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+    };
+    rt10_glass.push = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(ctx->device, "vkCmdPushDescriptorSetKHR");
+    VkDeviceSize mask_bytes = vk_rt03_timing ? sizeof(uint32_t) : RT10_GLASS_BYTES + RT10_GLASS_PATH_BYTES;
+    if (!rt10_glass.push || ctx->props.limits.maxStorageBufferRange < mask_bytes ||
+        !sun_pipeline(&rt10_glass.pipeline, bindings, sizeof bindings / sizeof bindings[0], 48,
+                      rt10_glass_spv, sizeof rt10_glass_spv))
+        return 0;
+    VkSamplerCreateInfo sampler = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
+    CREATE(rt10_glass.sampler, vkCreateSampler(ctx->device, &sampler, NULL, &rt10_glass.sampler));
+    sampler.magFilter = sampler.minFilter = VK_FILTER_NEAREST;
+    CREATE(rt10_glass.nearest, vkCreateSampler(ctx->device, &sampler, NULL, &rt10_glass.nearest));
+    RayProbe resources = {.ctx = ctx};
+    CHECK(ray_buffer(&resources, &rt10_glass.depth, RT10_GLASS_BYTES,
+                     VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, 0));
+    CHECK(ray_buffer(&resources, &rt10_glass.mask, mask_bytes,
+                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                     VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT, 0));
+    if (vk_rt03_timing) {
+        scene_timestamps(&resources, 4);
+        rt10_glass.timestamps = resources.timestamps;
+        rt10_glass.timestamp_mask = resources.timestamp_mask;
+    }
+    return rt10_glass.ready = 1;
+}
+
+int vk_rt10_glass_snapshot(VkExec *ex, VkImage depth) {
+    if (!vk_rt10_prepare_glass()) return 0;
+    vk_exec_barrier(ex);
+    rec_drain();
+    const VkBufferImageCopy copy = {
+        .imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1},
+        .imageExtent = {VK_RT08_WIDTH, VK_RT08_HEIGHT, 1}};
+    ray_barrier(ex->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkQueryPool times = rt10_glass.timestamps;
+    if (times) {
+        vkCmdResetQueryPool(ex->cb, times, 0, 4);
+        vkCmdWriteTimestamp2(ex->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, times, 0);
+    }
+    vkCmdCopyImageToBuffer(ex->cb, depth, VK_IMAGE_LAYOUT_GENERAL, rt10_glass.depth.handle, 1, &copy);
+    ray_barrier(ex->cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                COMPUTE, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+    if (times) vkCmdWriteTimestamp2(ex->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, times, 1);
+    ex->recorded += 3 + 3 * (times != VK_NULL_HANDLE);
+    return 1;
+}
+
+void vk_rt10_glass_trace(VkExec *ex, const VkImageView views[9], const float params[12]) {
+    VkDescriptorImageInfo images[9];
+    VkDeviceSize mask_bytes = vk_rt03_timing ? sizeof(uint32_t) : RT10_GLASS_BYTES + RT10_GLASS_PATH_BYTES;
+    const VkDescriptorBufferInfo buffers[] = {{rt10_glass.depth.handle, 0, RT10_GLASS_BYTES},
+        {rt10_glass.mask.handle, 0, mask_bytes}};
+    VkWriteDescriptorSet writes[11];
+    for (unsigned i = 0; i < 11; i++) {
+        writes[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = i,
+            .descriptorCount = 1};
+        if (i < 9) {
+            images[i] = (VkDescriptorImageInfo){i == 8 ? VK_NULL_HANDLE :
+                                               i < 3 ? rt10_glass.sampler : rt10_glass.nearest,
+                                               views[i], VK_IMAGE_LAYOUT_GENERAL};
+            writes[i].descriptorType = i == 8 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[i].pImageInfo = &images[i];
+        } else {
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[i].pBufferInfo = &buffers[i - 9];
+        }
+    }
+    vk_exec_barrier(ex);
+    rec_drain();
+    const SunPipeline *pass = &rt10_glass.pipeline;
+    ray_barrier(ex->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                COMPUTE, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    VkQueryPool times = rt10_glass.timestamps;
+    if (times) vkCmdWriteTimestamp2(ex->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, times, 2);
+    vkCmdFillBuffer(ex->cb, rt10_glass.mask.handle, 0, mask_bytes, 0);
+    ray_barrier(ex->cb, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, COMPUTE,
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    vkCmdBindPipeline(ex->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pass->pipe);
+    rt10_glass.push(ex->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pass->layout, 0, 11, writes);
+    vkCmdPushConstants(ex->cb, pass->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 48, params);
+    vkCmdDispatch(ex->cb, VK_RT08_WIDTH / 8, VK_RT08_HEIGHT / 8, 1);
+    ray_barrier(ex->cb, COMPUTE, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+                VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT);
+    if (times) vkCmdWriteTimestamp2(ex->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, times, 3);
+    rt10_glass.recorded = !vk_rt03_timing;
+    rt10_glass.timed = vk_rt03_timing;
+    ex->recorded += 8 + 2 * (times != VK_NULL_HANDLE);
+    vk_exec_draw_new_cb(ex);
+}
+
+void vk_rt10_glass_save(const char *directory) {
+    if (!rt10_glass.recorded) return;
+    rt08_write_reflection(directory, &rt10_glass.mask, 0, RT10_GLASS_BYTES, "rt10-glass-mask.raw");
+    rt08_write_reflection(directory, &rt10_glass.mask, RT10_GLASS_BYTES, RT10_GLASS_PATH_BYTES, "rt10-glass-paths.raw");
+    rt10_glass.recorded = 0;
+}
+
+VkBuffer vk_rt10_copy_opaque_guide(VkExec *ex, const VkImage images[4], VkImage depth) {
+    RayBuffer *guide = &sunlight.wet_guide;
+    if (!guide->handle) {
+        if (!images) return VK_NULL_HANDLE;
+        RayProbe resources = {.ctx = vk_ctx()};
+        if (ray_buffer(&resources, guide, RT10_OPAQUE_GUIDE_BYTES,
+                       VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, 0) != VK_SUCCESS)
+            return VK_NULL_HANDLE;
+        if (vk_rt03_timing) {
+            scene_timestamps(&resources, 4);
+            sunlight.wet_times = resources.timestamps;
+            sunlight.wet_time_mask = resources.timestamp_mask;
+        }
+    }
+    vk_exec_barrier(ex);
+    rec_drain();
+    ray_barrier(ex->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkQueryPool times = sunlight.wet_times;
+    unsigned begin = images ? 0 : 2;
+    if (times) {
+        vkCmdResetQueryPool(ex->cb, times, begin, 2);
+        vkCmdWriteTimestamp2(ex->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, times, begin);
+    }
+    if (images) {
+        VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {800, 448, 1}};
+        for (unsigned i = 0; i < 4; i++) {
+            copy.bufferOffset = i * RT10_OPAQUE_GUIDE_PLANE;
+            vkCmdCopyImageToBuffer(ex->cb, images[i], VK_IMAGE_LAYOUT_GENERAL, guide->handle, 1, &copy);
+        }
+    } else {
+        const VkBufferImageCopy copy = {.bufferOffset = 4 * RT10_OPAQUE_GUIDE_PLANE,
+            .imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1},
+            .imageExtent = {VK_RT08_WIDTH, VK_RT08_HEIGHT, 1}};
+        vkCmdCopyImageToBuffer(ex->cb, depth, VK_IMAGE_LAYOUT_GENERAL, guide->handle, 1, &copy);
+    }
+    ray_barrier(ex->cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                COMPUTE, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+    ex->recorded += images ? 6 : 3;
+    if (times) {
+        vkCmdWriteTimestamp2(ex->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, times, begin + 1);
+        sunlight.wet_timed = begin + 2;
+        ex->recorded += 3;
+    }
+    return guide->handle;
+}
+
 static void rt08_coverage(const RayBuffer *buffer) {
     uint32_t count[9];
     if (vmaCopyAllocationToMemory(sunlight.scene.ctx->vma, buffer->allocation, 0,
                                   count, rt08_count_bytes()) != VK_SUCCESS) return;
     rt_log("%s: %u candidate pixels, %u covered pixels, limit %u%s",
-           vk_rt09_diffuse ? "rt09" : "rt08", count[0], count[1], RT08_WORK_LIMIT,
+           vk_rt10_water ? "rt10" : vk_rt09_diffuse ? "rt09" : "rt08", count[0], count[1], RT08_WORK_LIMIT,
            count[0] > RT08_WORK_LIMIT ? ", native fallback" : "");
+    if (vk_rt10_water) rt_log("rt10: water transmitted %u pixels", count[2]);
     if (vk_rt09_diffuse)
         rt_log("rt09: rays diffuse %u, shadow %u, connections %u, blocked connections %u, history reused %u rejected %u, output pixels %u",
                count[2], count[3], count[4], count[8], count[5], count[6], count[7]);
@@ -1869,8 +2296,10 @@ void vk_rt08_save_hits(const char *directory) {
         rt08_coverage(&sunlight.reflection_work);
         VkDeviceSize bytes = vk_rt09_diffuse ? RT09_PIXEL_BYTES : RT08_PIXEL_BYTES;
         rt08_write_reflection(directory, &sunlight.reflection_pixels, 0, bytes,
+                              vk_rt10_water ? (sunlight.rt10_camera_pending ? "rt10-camera-endpoints.raw" : "rt10-water.raw") :
                               vk_rt09_diffuse ? "rt09-diffuse.raw" : "rt08-reflection.raw");
         rt08_write_reflection(directory, &sunlight.reflection_status, 0, bytes + 32,
+                              vk_rt10_water ? "rt10-water-status.raw" :
                               vk_rt09_diffuse ? "rt09-diffuse-status.raw" : "rt08-reflection-status.raw");
         if (vk_rt09_diffuse)
             rt08_write_reflection(directory, &sunlight.diffuse_pixels, RT09_OUTPUT_HEADER,
@@ -1949,7 +2378,8 @@ VkImageView vk_sun_shadow_record(VkExec *ex, const VkSunCaster *caster, uint32_t
     }
     if (p->timestamps) {
         vkCmdResetQueryPool(p->cb, p->timestamps, 0,
-                            vk_rt07_local ? 6 : vk_rt09_diffuse ? 5 : reconstruct || vk_rt08_screen ? 4 : 3);
+                            vk_rt07_local || vk_rt10_water ? 6 :
+                            vk_rt09_diffuse ? 5 : reconstruct || vk_rt08_screen ? 4 : 3);
         vkCmdWriteTimestamp2(p->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, p->timestamps, 0);
     }
     ray_barrier(p->cb, VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT | VK_PIPELINE_STAGE_2_HOST_BIT | COMPUTE,
@@ -2005,7 +2435,8 @@ VkImageView vk_sun_shadow_record(VkExec *ex, const VkSunCaster *caster, uint32_t
     if (hit_material) {
         rt08_scene_record(p, hit_material, params, &buffers[2], &buffers[0]);
         if (p->timestamps) vkCmdWriteTimestamp2(p->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, p->timestamps, 2);
-        ex->recorded += vk_rt08_screen ? 28 + 3 * (sunlight.reflection_readback.handle != VK_NULL_HANDLE) : 17;
+        int copied_counts = sunlight.reflection_readback.handle && !sunlight.rt10_camera_pending;
+        ex->recorded += vk_rt08_screen ? 28 + 3 * copied_counts : 17;
         if (vk_rt09_diffuse && sunlight.reflection_recorded) {
             const SunFrame now = {.camera = *params, .eye = {eye[0], eye[1], eye[2]},
                 .target = {scene_image, device->image, linear->image, light->image},
@@ -2013,7 +2444,7 @@ VkImageView vk_sun_shadow_record(VkExec *ex, const VkSunCaster *caster, uint32_t
                 .world_us = frame_step_world_us(), .config = cfg_version(), .camera_mode = input_camera_context()};
             rt09_reconstruct(p, &now, hit_material->lighting);
             if (p->timestamps) vkCmdWriteTimestamp2(p->cb, COMPUTE, p->timestamps, 4);
-            rt08_copy_counts(p);
+            rt08_copy_counts(p->cb);
             ex->recorded += 7;
         }
         vk_exec_draw_new_cb(ex);
@@ -2105,6 +2536,33 @@ VkImageView vk_sun_shadow_status(void) {
 }
 
 int vk_sun_shadow_reset(void) {
+    if (sunlight.wet_timed) {
+        VkCtx *ctx = vk_ctx();
+        uint64_t tick[4];
+        if (vkGetQueryPoolResults(ctx->device, sunlight.wet_times, 0, (uint32_t)sunlight.wet_timed,
+                                  sizeof tick, tick, sizeof *tick, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            uint64_t duration = (tick[1] - tick[0]) & sunlight.wet_time_mask;
+            if (sunlight.wet_timed == 4) duration += (tick[3] - tick[2]) & sunlight.wet_time_mask;
+            rt_log("rt10: GPU opaque guide snapshot %.3f ms", duration * (ctx->props.limits.timestampPeriod / 1e6));
+        }
+        sunlight.wet_timed = 0;
+    }
+    if (rt10_glass.timed) {
+        VkCtx *ctx = vk_ctx();
+        uint64_t tick[4];
+        if (rt10_glass.timestamps &&
+            vkGetQueryPoolResults(ctx->device, rt10_glass.timestamps, 0, 4, sizeof tick, tick, sizeof *tick,
+                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            double to_ms = ctx->props.limits.timestampPeriod / 1e6;
+            rt_log("rt10: GPU glass depth snapshot %.3f ms, transport %.3f ms",
+                   ((tick[1] - tick[0]) & rt10_glass.timestamp_mask) * to_ms,
+                   ((tick[3] - tick[2]) & rt10_glass.timestamp_mask) * to_ms);
+        }
+        uint32_t covered;
+        if (vmaCopyAllocationToMemory(ctx->vma, rt10_glass.mask.allocation, 0, &covered, sizeof covered) == VK_SUCCESS)
+            rt_log("rt10: glass transmitted %u pixels", covered);
+        rt10_glass.timed = 0;
+    }
     RayProbe *p = &sunlight.scene;
     if (!p->ctx) return 0;
     VkDevice d = p->ctx->device;
@@ -2119,6 +2577,7 @@ int vk_sun_shadow_reset(void) {
     sunlight.diffuse_proof_synced = 0;
     uint64_t tick[6];
     unsigned count = vk_rt07_local ? 2 + 2 * sunlight.local_timed :
+                     sunlight.rt10_color_timed ? 6 :
                      vk_rt09_diffuse ? 5 : sunlight.reconstruction.pipe || vk_rt08_screen ? 4 : 3;
     if (sunlight.dispatched && p->timestamps &&
         vkGetQueryPoolResults(d, p->timestamps, 0, count, sizeof tick, tick, sizeof *tick, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
@@ -2127,22 +2586,27 @@ int vk_sun_shadow_reset(void) {
             rt_log("rt07: GPU geometry decode and build %.3f ms", ((tick[1] - tick[0]) & p->timestamp_mask) * to_ms);
             for (unsigned i = 2; i + 1 < count; i += 2)
                 rt_log("rt07: GPU point draw %.3f ms", ((tick[i+1] - tick[i]) & p->timestamp_mask) * to_ms);
-        } else rt_log(vk_rt09_diffuse ? "rt09: GPU geometry decode and build %.3f ms, diffuse work %.3f ms" :
+        } else rt_log(vk_rt10_water ? "rt10: GPU geometry decode and build %.3f ms, water work %.3f ms" :
+                      vk_rt09_diffuse ? "rt09: GPU geometry decode and build %.3f ms, diffuse work %.3f ms" :
                       vk_rt08_trace ? "rt08: GPU geometry decode and build %.3f ms, material query %.3f ms" :
                       vk_rt06_ambient ? "rt06: GPU geometry decode and build %.3f ms, ambient trace %.3f ms" :
                                  "rt03: GPU geometry decode and build %.3f ms, sun trace %.3f ms",
                ((tick[1] - tick[0]) & p->timestamp_mask) * to_ms, ((tick[2] - tick[1]) & p->timestamp_mask) * to_ms);
         if (vk_rt08_screen && sunlight.reflection_recorded)
-            rt_log("%s: GPU scan %.3f ms, sparse trace %.3f ms", vk_rt09_diffuse ? "rt09" : "rt08",
+            rt_log("%s: GPU scan %.3f ms, sparse trace %.3f ms", vk_rt10_water ? "rt10" :
+                   vk_rt09_diffuse ? "rt09" : "rt08",
                    ((tick[3] - tick[1]) & p->timestamp_mask) * to_ms,
                    ((tick[2] - tick[3]) & p->timestamp_mask) * to_ms);
+        if (sunlight.rt10_color_timed)
+            rt_log("rt10: GPU opaque-color resolve %.3f ms", ((tick[5] - tick[4]) & p->timestamp_mask) * to_ms);
         if (vk_rt09_diffuse && sunlight.reflection_recorded)
             rt_log("rt09: GPU filter %.3f ms", ((tick[4] - tick[2]) & p->timestamp_mask) * to_ms);
         if (sunlight.reconstruction.pipe)
             rt_log("%s: GPU filter %.3f ms", vk_rt06_ambient ? "rt06" : "rt05",
                    ((tick[3] - tick[2]) & p->timestamp_mask) * to_ms);
     }
-    if (sunlight.reflection_recorded && sunlight.reflection_readback.handle) rt08_coverage(&sunlight.reflection_readback);
+    if (sunlight.reflection_recorded && sunlight.reflection_readback.handle && !sunlight.rt10_camera_pending)
+        rt08_coverage(&sunlight.reflection_readback);
     int current = 0;
     if (sunlight.rigid_action) {
         VkAccelerationStructureInstanceKHR rigid;
@@ -2157,15 +2621,34 @@ int vk_sun_shadow_reset(void) {
     if (!current) sunlight.rigid_generation = 0;
     sunlight.rigid_action = sunlight.mode_copied = sunlight.filter_copied = sunlight.dispatched = 0;
     sunlight.local_timed = sunlight.material_count = 0;
-    sunlight.reflection_recorded = 0;
+    sunlight.reflection_recorded = sunlight.rt10_camera_pending = sunlight.rt10_color_timed = 0;
     return current;
 }
 
 void vk_sun_shadow_release(void) {
     RayProbe *p = &sunlight.scene;
+    vk_sun_shadow_reset();
+    if (sunlight.wet_guide.handle) {
+        VkCtx *ctx = vk_ctx();
+        vkDestroyQueryPool(ctx->device, sunlight.wet_times, NULL);
+        vmaDestroyBuffer(ctx->vma, sunlight.wet_guide.handle, sunlight.wet_guide.allocation);
+        sunlight.wet_times = VK_NULL_HANDLE;
+        sunlight.wet_guide = (RayBuffer){0};
+    }
+    if (rt10_glass.tried) {
+        VkCtx *ctx = vk_ctx();
+        vkDestroyQueryPool(ctx->device, rt10_glass.timestamps, NULL);
+        vkDestroyPipeline(ctx->device, rt10_glass.pipeline.pipe, NULL);
+        vkDestroyPipelineLayout(ctx->device, rt10_glass.pipeline.layout, NULL);
+        vkDestroyDescriptorSetLayout(ctx->device, rt10_glass.pipeline.set, NULL);
+        vkDestroySampler(ctx->device, rt10_glass.sampler, NULL);
+        vkDestroySampler(ctx->device, rt10_glass.nearest, NULL);
+        if (rt10_glass.depth.handle) vmaDestroyBuffer(ctx->vma, rt10_glass.depth.handle, rt10_glass.depth.allocation);
+        if (rt10_glass.mask.handle) vmaDestroyBuffer(ctx->vma, rt10_glass.mask.handle, rt10_glass.mask.allocation);
+        memset(&rt10_glass, 0, sizeof rt10_glass);
+    }
     if (!p->ctx) return;
     VkDevice d = p->ctx->device;
-    vk_sun_shadow_reset();
     for (unsigned i = 0; i < 5; i++) {
         vkDestroyImageView(d, sunlight.view[i], NULL);
         if (sunlight.image[i]) vmaDestroyImage(p->ctx->vma, sunlight.image[i], sunlight.image_alloc[i]);
@@ -2191,7 +2674,7 @@ void vk_sun_shadow_release(void) {
     if (sunlight.diffuse_donors.handle)
         vmaDestroyBuffer(p->ctx->vma, sunlight.diffuse_donors.handle, sunlight.diffuse_donors.allocation);
     const SunPipeline *pipes[] = {&sunlight.visibility, &sunlight.casters, &sunlight.reconstruction,
-                                 &sunlight.material, &sunlight.reflection_scan, &sunlight.diffuse_filter};
+                                 &sunlight.material, &sunlight.reflection_scan, &sunlight.diffuse_filter, &sunlight.water_color};
     for (unsigned i = 0; i < sizeof pipes / sizeof *pipes; i++) {
         vkDestroyPipeline(d, pipes[i]->pipe, NULL);
         vkDestroyPipelineLayout(d, pipes[i]->layout, NULL);

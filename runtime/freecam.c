@@ -138,6 +138,20 @@ static void start(const double eye[3], const double target[3], uint64_t now) {
     memcpy(fc.pos, eye, sizeof fc.pos);
     fc.yaw = len > 1e-6 ? atan2(d[0], d[2]) : 0;
     fc.pitch = len > 1e-6 ? asin(fmax(-1.0, fmin(1.0, d[1] / len))) : 0;
+    // RT10's scripted comparisons need the same pose even when a validation
+    // run and a quiet run spend different wall time on the moving camera.
+    const char *fixture = rt_config()->seconds ? cfg_get("TOTK_RT10_FIXTURE_VIEW") : NULL;
+    if (fixture && *fixture) {
+        double x, y, z, yaw, pitch;
+        char extra;
+        if (sscanf(fixture, "%lf,%lf,%lf,%lf,%lf %c", &x, &y, &z, &yaw, &pitch, &extra) == 5 &&
+            isfinite(x) && isfinite(y) && isfinite(z) && isfinite(yaw) && fabs(pitch) <= PITCH_MAX_DEG) {
+            fc.pos[0] = x, fc.pos[1] = y, fc.pos[2] = z;
+            fc.yaw = remainder(yaw, 360.0) * M_PI / 180;
+            fc.pitch = pitch * M_PI / 180;
+            rt_log("rt10: fixture camera %.6f %.6f %.6f, yaw %.6f pitch %.6f", x, y, z, yaw, pitch);
+        } else rt_log("rt10: invalid fixture camera, using the starting game pose");
+    }
     fc.started = 1;
     fc.last_step = now;
     rt_log("freecam: starting at (%.1f %.1f %.1f)", eye[0], eye[1], eye[2]);

@@ -1247,7 +1247,7 @@ static int walk(VkExec *ex, const op_hdr *h, int depth, const op_hdr *stop) {
             break;
         case OP_COPY_B2B: case OP_COPY_B2T: case OP_COPY_T2B: case OP_COPY_T2T: case OP_CLEAR_TEX:
             if (h->op != OP_CLEAR_TEX) ex->fr.copies++;
-            if (vk_dump_armed) vk_dump_copy(ex, h->op, a);
+            if (vk_dump_armed && h->op != OP_COPY_B2B && h->op != OP_COPY_T2B) vk_dump_copy(ex, h->op, a);
             // fall through
         case OP_SIGNAL_EVENT: case OP_REPORT_COUNTER: case OP_RESET_COUNTER: case OP_RENDER_ENABLE: case OP_RENDER_COND:
         case OP_CLEAR_BUF:

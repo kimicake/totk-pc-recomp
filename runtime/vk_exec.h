@@ -336,7 +336,7 @@ int vk_dump_geometry_active(void);
 uint32_t *vk_scene_xfb_spirv(const uint32_t *words, size_t count, size_t *patched_count);
 uint32_t *vk_scene_xfb_spirv_uv(const uint32_t *words, size_t count, size_t *patched_count);
 uint32_t *vk_scene_xfb_spirv_material(const uint32_t *words, size_t count, size_t *patched_count);
-extern int vk_rt08_capture, vk_rt08_trace, vk_rt08_screen, vk_rt09_diffuse, vk_rt09_history_debug;
+extern int vk_rt08_capture, vk_rt08_trace, vk_rt08_screen, vk_rt09_diffuse, vk_rt09_history_debug, vk_rt10_water;
 int vk_scene_capture_supported(void);
 int vk_scene_capture_allocate(int sun_shadow);
 const GfxShader *vk_scene_capture_shader(const VkExec *ex, const GfxShader *vs, const GfxShader *fs);
@@ -378,14 +378,27 @@ enum {
 typedef struct {
     VkDescriptorImageInfo environment, device_depth, linear_depth, classes, normals;
     float sunlight[4];
+    VkBuffer opaque_guide;
 } VkRt08Lighting;
 typedef struct {
     VkDescriptorImageInfo base_color, normal, parameters;
     const VkRt08Lighting *lighting;
     uint32_t first, count, feedback_first;
+    int camera_only;
 } VkRt08Material;
+int vk_rt10_transport_ready(void);
+int vk_rt10_camera_pending(void);
+void vk_rt10_resolve_color(VkExec *ex, VkImageView view, VkSampler sampler, uint32_t classes);
+void vk_dump_rt10_opaque_color(VkExec *ex, const GfxShader *vs, const GfxShader *fs);
+void vk_dump_rt10_interface_before(VkExec *ex, const GfxShader *vs, const GfxShader *fs);
+VkBuffer vk_rt10_copy_opaque_guide(VkExec *ex, const VkImage images[4], VkImage depth);
+int vk_rt10_prepare_glass(void);
+int vk_rt10_glass_snapshot(VkExec *ex, VkImage device_depth);
+void vk_rt10_glass_trace(VkExec *ex, const VkImageView views[9], const float params[12]);
+void vk_rt10_glass_save(const char *directory);
 void vk_rt08_save_hits(const char *directory);
 void vk_rt09_save_history(const char *directory, unsigned step, uint64_t present);
+uint32_t *vk_rt10_water_spirv(const uint32_t *source, size_t words, size_t *written);
 uint32_t *vk_rt08_reflection_spirv(const uint32_t *source, size_t words, size_t *written);
 uint32_t *vk_rt09_diffuse_spirv(const uint32_t *source, size_t words, size_t *written, int proof);
 int vk_rt09_fragment_proof(void);
@@ -472,7 +485,7 @@ void vk_dump_draw(VkExec *ex, const VkPipeState *s, VkPipeline p, const VkPipeIn
                   const p_draw_idx *verified_packet, int measured_replacement);
 void vk_dump_dispatch(VkExec *ex, const GfxShader *cs, VkPipeline p, const VkPipeInfo *info, const p_dispatch *d);
 void vk_dump_lighting_image_write(const VkExec *ex, const VkTexImage *image, uint32_t level, uint32_t layer);
-void vk_dump_copy(VkExec *ex, uint32_t op, const void *payload);   // before a copy or texture clear is replayed
+void vk_dump_copy(VkExec *ex, uint32_t op, const void *payload);   // exports copies and clears during transfer replay
 void vk_dump_present(uint64_t frame);    // vk_be_present: waits for the dump frame's copies and closes the logs
 
 // c0, the NVN driver constant bank of one stage (vk_exec_draw.c; TOTK_FIX_C0=0 binds zeros instead): bank is

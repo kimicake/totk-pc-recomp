@@ -3826,6 +3826,10 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart, const 
     }
     const GfxShader *raster_vs = vs, *capture_vs = vs;
     int capture = vk_dump_armed && vk_dump_geometry_active();
+    if (vk_rt10_water && capture) {
+        if (verified_packet) vk_dump_rt10_opaque_color(ex, vs, fs);
+        vk_dump_rt10_interface_before(ex, vs, fs);
+    }
     if (capture || vk_rt03_warm) capture_vs = vk_scene_capture_shader(ex, vs, fs);
     if (capture && !vk_rt03_timing) vs = capture_vs;
     uint32_t fbl = feedback_prepare(ex, fs);
@@ -4115,7 +4119,7 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart, const 
     feedback_written(ex, sp);
     bind_vertex_buffers(ex);
     if (vk_dump_armed) {
-        VkViewport viewport = (capture && vk_rt05_shadows) || (ex->pass_w == 800 && ex->pass_h == 448) ?
+        VkViewport viewport = (capture && (vk_rt05_shadows || vk_rt10_water)) || (ex->pass_w == 800 && ex->pass_h == 448) ?
                               draw_viewport(ex) : (VkViewport){0};
         vk_dump_draw(ex, sp, p, info, viewport, lighting, rt05_bound == VK_RT05_REPLACED);
     }
@@ -5038,7 +5042,7 @@ int vk_exec_full_sampled_view_locked(const VkTexImage *image, VkImageView view) 
         if (node->view != view) continue;
         const ViewKey *k = &node->k;
         return k->format == image->format && k->type == VK_IMAGE_VIEW_TYPE_2D &&
-               k->aspect == VK_IMAGE_ASPECT_COLOR_BIT && !k->level0 && k->levels == image->levels &&
+               k->aspect == image->aspect && !k->level0 && k->levels == image->levels &&
                !k->layer0 && k->layers == 1;
     }
     return 0;
@@ -5555,6 +5559,10 @@ void vk_exec_ub_flush(VkExec *ex) {
             }
         VkBufferCopy cp = {OV.p[i].soff, OV.p[i].sp.offset, OV.p[i].size};
         vkCmdCopyBuffer(ex->cb, OV.p[i].src, OV.p[i].sp.buffer, 1, &cp);
+        if (vk_dump_armed) {
+            const p_update_ub written = {OV.p[i].dst, OV.p[i].size};
+            vk_dump_copy(ex, OP_UPDATE_UB, &written);
+        }
         ex->recorded++;
     }
     OV.np = 0;
@@ -5795,6 +5803,8 @@ static void op_update_ub(VkExec *ex, const p_update_ub *u) {
             vk_mem_count(sp.cls, VK_MUSE_GPU_WRITE, u->size);
             note_written(ex, u->dst, u->size);
             upd_note(ex, u);
+            // A draw can read the scratch overlay before the deferred copy reaches the buffer.
+            if (vk_dump_armed) vk_dump_copy(ex, OP_UPDATE_UB, u);
             OV.c_overlaid++;
             if (!ex->in_pass) OV.c_overlaid_out++;
             return;
@@ -5815,6 +5825,7 @@ static void op_update_ub(VkExec *ex, const p_update_ub *u) {
     vk_mem_count(sp.cls, VK_MUSE_GPU_WRITE, u->size);
     note_written(ex, u->dst, u->size);
     upd_note(ex, u);
+    if (vk_dump_armed) vk_dump_copy(ex, OP_UPDATE_UB, u);
 }
 
 // ---- bind ops

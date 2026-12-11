@@ -1,0 +1,179 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "rt10_thin.glsl"
+#include "rt10_grid.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D opaque_radiance;
+layout(binding = 1) uniform sampler2D opaque_weight;
+layout(binding = 2) uniform sampler2D opaque_addend;
+layout(binding = 3) uniform sampler2D opaque_depth;
+layout(binding = 4) uniform sampler2D classes;
+layout(binding = 5) uniform sampler2D normals;
+layout(binding = 6) uniform sampler2D device_depth;
+layout(binding = 7) uniform sampler2D linear_depth;
+layout(binding = 8, r11f_g11f_b10f) uniform image2D scene;
+layout(std430, binding = 9) readonly buffer PriorDepth { float prior_depth[]; };
+layout(std430, binding = 10) buffer Mask { uint paths[]; };
+layout(push_constant) uniform Params {
+    vec4 projection;
+    vec4 clip_depth;
+    vec4 optical;
+} pc;
+
+const ivec2 SIZE = ivec2(1600, 896);
+const ivec2 GUIDE = SIZE / 2;
+
+vec3 point_at(vec2 uv, float depth) {
+    return vec3((uv * vec2(2, -2) + vec2(-1, 1)) * depth / pc.projection.xy, -depth);
+}
+
+// The depth walk and its diagnostic export must agree at pixel boundaries.
+precise vec2 pixel_at(vec3 p) {
+    return (p.xy * pc.projection.xy / -p.z * vec2(.5, -.5) + .5) * vec2(GUIDE);
+}
+
+float device_at(float view_z) {
+    return .5 + .5 * (fma(view_z, pc.clip_depth.x, pc.clip_depth.y) /
+                      fma(view_z, pc.clip_depth.z, pc.clip_depth.w));
+}
+
+// Path endpoints use full-resolution pixel coordinates and view-space Z.
+struct GlassPath {
+    vec3 surface, exit_point, hit;
+    vec2 seed, donor_window;
+};
+
+bool path_clear(vec3 from, vec3 to, bool donor, out vec2 donor_window) {
+    RayGrid walk;
+    if (!ray_grid(from.xy, to.xy, SIZE, walk)) return false;
+    float a = device_at(from.z), b = device_at(to.z);
+    for (int cell = 0; cell < 32; ++cell) {
+        bool last = all(equal(walk.cell, walk.last));
+        float prior = prior_depth[walk.cell.y * SIZE.x + walk.cell.x];
+        float ray_depth = mix(a, b, ray_grid_exit(walk));
+        // Allow the depth sample to sit behind the fitted hit, but reject
+        // a nearer opaque surface beyond the shared 6 mm depth allowance.
+        if (last && donor) {
+            donor_window = vec2(device_at(to.z + .006), device_at(to.z - .025) + 2e-7);
+            return prior + 2e-7 >= donor_window.x && prior <= donor_window.y;
+        }
+        if (!(prior > 0 && prior <= 1 && prior + 2e-7 >= ray_depth)) return false;
+        if (last) return true;
+        ray_grid_step(walk);
+    }
+    return false;
+}
+
+float donor_depth(ivec2 p) {
+    return fma(texelFetch(opaque_depth, p, 0).r, pc.projection.w - pc.projection.z, pc.projection.z);
+}
+
+vec3 vertex_at(ivec2 pixel, float depth) {
+    return point_at((vec2(pixel) + .5) / vec2(GUIDE), depth);
+}
+
+float triangle(vec3 p, vec3 d, vec3 a, vec3 b, vec3 c) {
+    vec3 e = b - a, f = c - a;
+    vec3 h = cross(d, f);
+    float det = dot(e, h);
+    if (abs(det) < 1e-8) return 5;
+    vec3 s = p - a, q = cross(s, e);
+    float u = dot(s, h) / det, v = dot(d, q) / det;
+    float t = dot(f, q) / det;
+    return u >= 0 && v >= 0 && u + v <= 1 && t > .015 && t < 5 ? t : 5;
+}
+
+// The native half-resolution layer provides the nearest opaque surface. A
+// discontinuous quad may straddle separate actors, so do not trace through it.
+bool trace_transmission(ivec2 pixel, vec3 p, vec3 d, out vec3 hit, out vec2 guess) {
+    float z = donor_depth(pixel / 2);
+    if (!(z > -p.z + .02 && z < -p.z + 5 && d.z < 0)) return false;
+    guess = pixel_at(p + d * ((-z - p.z) / d.z));
+    if (!(all(greaterThanEqual(guess, vec2(.5))) && all(lessThan(guess, vec2(GUIDE) - .5)))) return false;
+    ivec2 a = ivec2(floor(guess - .5));
+    ivec2 b = a + ivec2(1, 0), c = a + ivec2(0, 1), e = a + ivec2(1);
+    vec4 z4 = vec4(donor_depth(a), donor_depth(b), donor_depth(c), donor_depth(e));
+    float lo = min(min(z4.x, z4.y), min(z4.z, z4.w));
+    float hi = max(max(z4.x, z4.y), max(z4.z, z4.w));
+    if (!(hi - lo < .12 && lo > -p.z + .02)) return false;
+    vec3 v0 = vertex_at(a, z4.x), v1 = vertex_at(b, z4.y);
+    vec3 v2 = vertex_at(c, z4.z), v3 = vertex_at(e, z4.w);
+    float t = min(triangle(p, d, v0, v1, v2), triangle(p, d, v1, v3, v2));
+    if (!(t < 5)) return false;
+    hit = p + d * t;
+    return true;
+}
+
+bool transport(ivec2 s, out GlassPath path) {
+    uint i = uint(s.y * SIZE.x + s.x);
+    vec2 material = texelFetch(classes, s, 0).rg;
+    if (any(notEqual(ivec2(round(material * 255)), ivec2(16, 0)))) return false;
+    float d = texelFetch(device_depth, s, 0).r;
+    if (!(d > 0 && d < prior_depth[i])) return false;
+    float z = fma(texelFetch(linear_depth, s, 0).r, pc.projection.w - pc.projection.z, pc.projection.z);
+    float check_depth = device_at(-z);
+    if (!(abs(d - check_depth) <= 2e-7 && z > pc.projection.z && z < 64)) return false;
+
+    vec3 surface = point_at((vec2(s) + .5) / vec2(SIZE), z);
+    vec3 incident = normalize(surface);
+    vec3 packed = texelFetch(normals, s, 0).rgb;
+    uint signs = uint(round(packed.z * 255));
+    vec2 xy = packed.xy * vec2((signs & 2u) != 0 ? 1 : -1, (signs & 1u) != 0 ? 1 : -1);
+    float r2 = dot(xy, xy);
+    if (!(r2 < 1)) return false;
+    vec3 n = vec3(2 * xy * sqrt(1 - r2), 1 - 2 * r2);
+    ThinPaths thin;
+    if (dot(incident, n) > -.35 ||
+        !thin_paths(RT10_THIN, incident, n, pc.optical.x, 1.5, vec3(.02), thin)) return false;
+    vec3 exit_point = surface + thin.exit_offset, hit;
+    if (!trace_transmission(s, exit_point, thin.transmitted, hit, path.seed)) return false;
+    path.surface = vec3(2 * pixel_at(surface), surface.z);
+    path.exit_point = vec3(2 * pixel_at(exit_point), exit_point.z);
+    path.hit = vec3(2 * pixel_at(hit), hit.z);
+    vec2 unused_window;
+    if (!path_clear(path.surface, path.exit_point, false, unused_window) ||
+        !path_clear(path.exit_point, path.hit, true, path.donor_window))
+        return false;
+
+    vec2 uv = path.hit.xy / vec2(SIZE);
+    vec3 radiance = textureLod(opaque_radiance, uv, 0).rgb;
+    vec3 addend = textureLod(opaque_addend, uv, 0).rgb;
+    float weight = textureLod(opaque_weight, uv, 0).a;
+    vec3 source = fma(radiance, vec3(weight), addend);
+    vec3 native = imageLoad(scene, s).rgb;
+    if (!all(greaterThanEqual(source, vec3(0))) || !all(lessThanEqual(source, vec3(64))) ||
+        !all(greaterThanEqual(native, vec3(0))) || !all(lessThanEqual(native, vec3(64)))) return false;
+    imageStore(scene, s, vec4(mix(native, source, thin.transmittance * pc.optical.y), 1));
+    return true;
+}
+
+void main() {
+    ivec2 s = ivec2(gl_GlobalInvocationID.xy);
+    GlassPath path;
+    bool accepted = transport(s, path);
+    if (pc.optical.w != 0) {
+        int index = s.y * SIZE.x + s.x;
+        paths[index] = accepted ? 2u : 0u;
+        if (accepted) {
+            int base = SIZE.x * SIZE.y + 13 * index;
+            vec3 points[] = {path.surface, path.exit_point, path.hit};
+            for (int point = 0; point < 3; point++) {
+                uvec3 bits = floatBitsToUint(points[point]);
+                paths[base + 3 * point] = bits.x;
+                paths[base + 3 * point + 1] = bits.y;
+                paths[base + 3 * point + 2] = bits.z;
+            }
+            paths[base + 9] = floatBitsToUint(path.donor_window.x);
+            paths[base + 10] = floatBitsToUint(path.donor_window.y);
+            paths[base + 11] = floatBitsToUint(path.seed.x);
+            paths[base + 12] = floatBitsToUint(path.seed.y);
+        }
+        return;
+    }
+
+    uint covered = subgroupBallotBitCount(subgroupBallot(accepted));
+    if (subgroupElect() && covered != 0) atomicAdd(paths[0], covered);
+}

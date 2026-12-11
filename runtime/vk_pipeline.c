@@ -208,6 +208,7 @@ static void cache_load(VkCtx *c) {
             size = 0;
         }
     }
+    rt_log("vk_pipeline: cache input: %zu bytes", size);
     if (size) rt_log("vk_pipeline: cache read: %.1f MB", (double)size / 1e6);
     VkPipelineCacheCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = size,
                                     .pInitialData = size ? data : NULL};
@@ -2036,6 +2037,7 @@ typedef struct {
 static struct {
     char path[PLAT_PATH_MAX * 2];
     int header_ok;                     // the file exists with our header: append
+    int fixed_seed;                    // a replay uses these startup records without appending
     uint64_t *seen;                    // open addressing set of record hashes (0 empty)
     uint32_t seen_cap, seen_n;
     KeyRec *pend;                      // records not written yet
@@ -2092,7 +2094,7 @@ static void rec_fill(KeyRec *r, const VkPipeState *s) {
 
 // A pipeline was built for a draw: queue its record for the file. Caller holds P.lock.
 static void keys_note(const VkPipeState *s) {
-    if (!A.on || !K.path[0]) return;
+    if (!A.on || !K.path[0] || K.fixed_seed) return;
     static const uint8_t none[32];
     if (!memcmp(gfx_shader_input_id(s->vs), none, 32) ||
         (s->fs && !memcmp(gfx_shader_input_id(s->fs), none, 32))) return;   // runtime-owned shaders cannot be prewarmed
@@ -2137,6 +2139,35 @@ static void keys_flush(void) {
 // Reads the key file into K.file and its record hashes into the set. Caller holds P.lock (ensure_init).
 static void keys_open(void) {
     if (!A.on || !P.cache_path[0]) return;
+    const char *seed = cfg_get("TOTK_PIPE_KEYS_SEED");
+    if (seed && *seed) {
+        K.fixed_seed = 1;
+        uint64_t size = 0;
+        uint8_t *data = plat_file_read(seed, &size);
+        KeysHeader header;
+        if (!data || size <= sizeof header || (size - sizeof header) % sizeof(KeyRec) ||
+            strlen(seed) >= sizeof K.path) {
+            free(data);
+            rt_log("vk_pipeline: invalid fixed pipeline key seed (%s)", seed);
+            return;
+        }
+        memcpy(&header, data, sizeof header);
+        if (memcmp(header.magic, "TOTKPKEY", 8) || header.version != KEYS_VERSION ||
+            header.rec_size != sizeof(KeyRec)) {
+            free(data);
+            rt_log("vk_pipeline: incompatible fixed pipeline key seed (%s)", seed);
+            return;
+        }
+        uint8_t hash[32];
+        char hex[65];
+        rt_sha256(data, (size_t)size, hash);
+        for (unsigned i = 0; i < sizeof hash; ++i) snprintf(hex + i * 2, 3, "%02x", hash[i]);
+        snprintf(K.path, sizeof K.path, "%s", seed);
+        K.file_n = ((size_t)size - sizeof header) / sizeof(KeyRec);
+        K.file = memmove(data, data + sizeof header, K.file_n * sizeof(KeyRec));
+        rt_log("vk_pipeline: fixed pipeline key seed sha256 %s (%zu records)", hex, K.file_n);
+        return;
+    }
     snprintf(K.path, sizeof K.path, "%s", P.cache_path);
     char *slash = strrchr(K.path, '\\'), *fslash = strrchr(K.path, '/');
     if (fslash > slash) slash = fslash;

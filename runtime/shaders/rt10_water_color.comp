@@ -1,0 +1,47 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "rt10_water_mask.glsl"
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) buffer Pixels { vec4 pixels[]; };
+layout(std430, binding = 1) buffer Work {
+    uint count;
+    uint covered_pixels;
+    uint transmitted_pixels;
+    uint pad;
+    uint candidates[4096];
+    vec4 endpoints[];
+} work;
+layout(binding = 2) uniform sampler2D opaque_color;
+layout(std430, binding = 3) buffer Diagnostics {
+    vec4 lower, upper;
+    uvec4 status[];
+} diagnostics;
+layout(push_constant) uniform Ready { uint opaque_classes; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= work.count || work.count > work.candidates.length()) return;
+    uint pixel = work.candidates[i] & 0xffffffu;
+    if (pixel >= pixels.length()) return;
+    vec4 value = work.endpoints[i];
+    if (!(value.w > 0 && value.w <= 1)) return;
+    uint material = uint(value.z);
+    if (material > 13 || (opaque_classes & (1u << material)) == 0) {
+        if (pixel < diagnostics.status.length())
+            diagnostics.status[pixel] = resolved_reflection(diagnostics.status[pixel], 11u);
+        return;
+    }
+    ivec2 hit = ivec2(value.xy);
+    vec3 radiance = texelFetch(opaque_color, hit, 0).rgb;
+    bool valid = all(greaterThanEqual(radiance, vec3(0))) && all(lessThanEqual(radiance, vec3(64)));
+    if (pixel < diagnostics.status.length()) {
+        diagnostics.status[pixel] = resolved_reflection(diagnostics.status[pixel], valid ? 0u : 12u);
+        if (valid) {
+            uint donor = uint(hit.y * textureSize(opaque_color, 0).x + hit.x) + 1u;
+            diagnostics.status[pixel].w |= donor << 1;
+        }
+    }
+    if (!valid) return;
+    if (pixels[pixel].w == 0) atomicAdd(work.covered_pixels, 1);
+    pixels[pixel] += vec4(radiance * value.w, value.w);
+}

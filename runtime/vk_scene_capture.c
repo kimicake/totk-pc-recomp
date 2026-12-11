@@ -584,6 +584,7 @@ VkImageView vk_scene_capture_sun(VkExec *ex, const float *c4, const VkTexImage *
     uint32_t draws = 0, triangles = 0, omitted = capture.budget;
     int matched_camera = 0;
     VkRt08Material hit_material = {0};
+    const SceneDraw *water_donor = NULL;
     unsigned posed = 0, unmatched_pose = 0;
     const SceneDraw *rigid_draw = NULL;
     VkSunRigid rigid = {0};
@@ -594,7 +595,12 @@ VkImageView vk_scene_capture_sun(VkExec *ex, const float *c4, const VkTexImage *
             d->viewport.y == 896 && d->viewport.width == 1600 && d->viewport.height == -896 &&
             d->viewport.minDepth == 0 && d->viewport.maxDepth == 1 &&
             !memcmp(d->camera, c4, 12 * sizeof(float)) && !memcmp(d->camera + 28, proj, 16 * sizeof(float)))
-            matched_camera = 1;
+            {
+                matched_camera = 1;
+                if (vk_rt10_water && lighting && d->capacity <= 192u * VK_RT08_MAX_MATERIAL_TRIANGLES &&
+                    (!water_donor || d->capacity > water_donor->capacity) && rt08_material_current(d))
+                    water_donor = d;
+            }
         if (d->width != 800 || d->height != 800 || d->masked) continue;
         const SceneDraw *pose = NULL;
         if (d->shader == SKINNED_CASCADE_VS) {
@@ -665,6 +671,29 @@ VkImageView vk_scene_capture_sun(VkExec *ex, const float *c4, const VkTexImage *
         }
     }
     if (vk_rt04_capture) rt_log("rt04: %u posed caster draws, %u without matching raster pose", posed, unmatched_pose);
+    if (!draws && water_donor) {
+        // Some views lack the cascade family. Camera-only geometry may contribute
+        // when the trace can prove the reflected hit against current raster depth.
+        VkSunCaster *caster = &casters[draws++];
+        *caster = (VkSunCaster){0};
+        for (unsigned row = 0; row < 3; row++) {
+            float *clip_to_eye = caster->posed_clip_to_eye_rows + row * 4;
+            clip_to_eye[0] = params.world_from_view[row][0] / proj[0];
+            clip_to_eye[1] = params.world_from_view[row][1] / proj[5];
+            clip_to_eye[3] = -params.world_from_view[row][2];
+        }
+        triangles = (uint32_t)(water_donor->capacity / 192);
+        caster->range[1] = triangles;
+        caster->range[2] = (uint32_t)(water_donor->offset / 16);
+        caster->range[3] = POSITION_BYTES / 4 + (unsigned)(water_donor - capture.draw);
+        caster->pose[2] = water_donor->cull;
+        caster->pose[3] = water_donor->front_cw | 4u;
+        hit_material = (VkRt08Material){
+            .base_color = water_donor->material[0].descriptor, .normal = water_donor->material[2].descriptor,
+            .parameters = water_donor->material[1].descriptor, .lighting = lighting,
+            .count = triangles, .feedback_first = (uint32_t)(water_donor->offset / 16), .camera_only = 1};
+        rt_log("rt10: %u camera donor triangles, only depth-matched reflection", triangles);
+    }
     if (!matched_camera || !draws) {
         rt_log("rt03: caster capture has %u sunlight draws and %s matching receiver camera",
                draws, matched_camera ? "a" : "no");

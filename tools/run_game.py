@@ -186,6 +186,7 @@ def main():
     ap.add_argument('--shot', type=Path, help='PNG of the last frame; turns async pipeline builds off (boot.c)')
     ap.add_argument('--log', type=Path, help='default: <exe dir>/logs/<tag>.log')
     ap.add_argument('--env', action='append', default=[], metavar='KEY=VALUE', help='extra environment, repeatable')
+    ap.add_argument('--clean-totk-env', action='store_true', help='start without inherited TOTK_* settings')
     ap.add_argument('--quiet', action='store_true', help='wait until no other totk.exe or ninja.exe runs (benchmarks)')
     ap.add_argument('--show', action='store_true', help='open the window on top; by default it opens behind other windows')
     a = ap.parse_args()
@@ -206,7 +207,8 @@ def main():
                 time.sleep(10)
         profile_copy(prof, a.save)
 
-        env = dict(os.environ, TOTK_ASSUME_FOCUS='1', TOTK_INPUT='none', TOTK_INPUT_SCRIPT=str(a.script.resolve()))
+        env = {k: v for k, v in os.environ.items() if not (a.clean_totk_env and k.upper().startswith('TOTK_'))}
+        env.update(TOTK_ASSUME_FOCUS='1', TOTK_INPUT='none', TOTK_INPUT_SCRIPT=str(a.script.resolve()))
         if not a.show:
             env['TOTK_BACKGROUND_WINDOW'] = '1'
         for kv in a.env:

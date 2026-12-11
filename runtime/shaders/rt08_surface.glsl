@@ -69,6 +69,12 @@ Hit trace_hit(vec3 origin, vec3 direction, float limit, float pixel_angle, bool 
         primitive < pc.mesh.x || primitive - pc.mesh.x >= pc.mesh.y)
         return hit;
 
+#ifdef RT10_CAMERA_DONOR
+    if ((pc.mesh.w & RT10_CAMERA_DONOR) != 0u) {
+        hit.status.xy = uvec2(0, 1);
+        return hit;
+    }
+#endif
     hit.status.xy = uvec2(3, 1);
     uint i = pc.mesh.z + 12 * (primitive - pc.mesh.x);
     if (i >= attr.length() || attr.length() - i < 12) return hit;

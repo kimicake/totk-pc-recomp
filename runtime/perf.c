@@ -291,7 +291,9 @@ void perf_present(uint64_t frame) {
     static uint64_t slow_ns;   // TOTK_PERF_SLOW_MS (default 50): frames at least this long get a line of their own
     if (!slow_ns) {
         const char *e = cfg_get("TOTK_PERF_SLOW_MS");
-        slow_ns = (uint64_t)(e && atoi(e) > 0 ? atoi(e) : 50) * 1000000ull;
+        unsigned slow_ms = e && atoi(e) > 0 ? (unsigned)atoi(e) : 50;
+        slow_ns = (uint64_t)slow_ms * 1000000ull;
+        rt_log("perf: slow-frame threshold %u ms", slow_ms);
     }
     if (last) {
         sum += d;

@@ -170,6 +170,7 @@ static int create_instance(void) {
                            (ab_want ? VK_DEBUG_UTILS_MESSAGE_TYPE_DEVICE_ADDRESS_BINDING_BIT_EXT : 0),
             .pfnUserCallback = debug_cb};
         if (!f || f(g_vk.instance, &mi, NULL, &g_vk.messenger) != VK_SUCCESS) ab_want = 0;
+        else if (validate) rt_log("vk: Vulkan validation active (%s)", layers[0]);
     }
     return 1;
 }

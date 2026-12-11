@@ -561,7 +561,11 @@ static void copy_buffer_image(VkExec *ex, const p_copy_b2t *p, int to_image) {
         if (vk_dump_armed && (vk_rt05_shadows || vk_rt07_local || vk_rt08_screen))
             vk_dump_lighting_image_write(ex, s.img, c.imageSubresource.mipLevel, c.imageSubresource.baseArrayLayer);
         vk_texture_gpu_written(p->tex);
-    } else vk_mem_gpu_wrote(&m, size), note_gpu_write(ex, p->src, size);
+    } else {
+        vk_mem_gpu_wrote(&m, size);
+        note_gpu_write(ex, p->src, size);
+        if (vk_dump_armed) vk_dump_copy(ex, OP_COPY_T2B, p);
+    }
 }
 
 static int copy_samples_compatible(const Sub *s, const Sub *d) {
@@ -720,7 +724,14 @@ static void copy_b2b(VkExec *ex, const p_copy_b2b *p) {
         vk_mem_count(d.cls, VK_MUSE_GPU_WRITE, n);
         src += n, dst += n, left -= n;
     }
-    if (started) note_gpu_write(ex, p->dst, p->size - left);
+    if (started) {
+        note_gpu_write(ex, p->dst, p->size - left);
+        if (vk_dump_armed) {
+            // The first accepted chunk closed the previous pass and captured its source bytes.
+            const p_copy_b2b copied = {p->src, p->dst, p->size - left};
+            vk_dump_copy(ex, OP_COPY_B2B, &copied);
+        }
+    }
 }
 
 // ---- buffer fills (ClearBuffer, and ReportValue as a 4-byte one): vkCmdFillBuffer in GPU order after a full
@@ -765,7 +776,13 @@ static void clear_buf(VkExec *ex, const p_clear_buf *p) {
         vk_mem_count(d.cls, VK_MUSE_GPU_WRITE, n);
         dst += n, left -= n;
     }
-    if (started) note_gpu_write(ex, p->addr, p->size - left);
+    if (started) {
+        note_gpu_write(ex, p->addr, p->size - left);
+        if (vk_dump_armed) {
+            const p_clear_buf filled = {p->addr, p->size - left, p->value, 0};
+            vk_dump_copy(ex, OP_CLEAR_BUF, &filled);
+        }
+    }
 }
 
 // ---- texture clears

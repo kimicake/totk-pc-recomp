@@ -1,0 +1,78 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+#include "rt10_interface.glsl"
+#include "rt10_grid.glsl"
+#include "rt10_water_mask.glsl"
+
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
+
+struct Ray {
+    vec4 origin_min;
+    vec4 direction_max;
+};
+struct Hit {
+    uint primitive;
+    float distance;
+};
+struct Result {
+    Hit reflected, transmitted;
+    vec4 optics;
+};
+layout(std430, set = 0, binding = 1) writeonly buffer Results {
+    Result results[];
+};
+layout(std430, set = 0, binding = 2) readonly buffer Rays {
+    Ray samples[];
+};
+
+Hit marker(vec3 origin, vec3 dir, float minimum, float maximum) {
+    rayQueryEXT ray;
+    rayQueryInitializeEXT(ray, scene, gl_RayFlagsOpaqueEXT, 0xff, origin, minimum, dir, maximum);
+    while (rayQueryProceedEXT(ray)) {}
+    if (rayQueryGetIntersectionTypeEXT(ray, true) == gl_RayQueryCommittedIntersectionTriangleEXT)
+        return Hit(rayQueryGetIntersectionPrimitiveIndexEXT(ray, true), rayQueryGetIntersectionTEXT(ray, true));
+    return Hit(0xffffffffu, -1);
+}
+
+// Exercise a gap that the endpoints and midpoint all miss.
+bool grid_fixture() {
+    RayGrid walk;
+    if (!ray_grid(vec2(20.5, 492.8), vec2(20.5, 480.62), ivec2(1600, 896), walk)) return false;
+    bool visited_gap = false;
+    float previous = 0;
+    for (int cell = 0; cell < 20; ++cell) {
+        float next = ray_grid_exit(walk);
+        if (next < previous || next > 1) return false;
+        previous = next;
+        visited_gap = visited_gap || walk.cell.y == 489;
+        if (all(equal(walk.cell, walk.last))) return visited_gap && cell == 12;
+        ray_grid_step(walk);
+    }
+    return false;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= results.length() || i >= samples.length()) return;
+    Ray sample_ray = samples[i];
+    vec3 p = sample_ray.origin_min.xyz;
+    vec3 surface = vec3(0, 1, 0);
+    float tilt = sample_ray.origin_min.w;
+    vec3 wave = vec3(tilt, sqrt(1 - tilt * tilt), 0);
+    Result result = Result(Hit(0xffffffffu, -1), Hit(0xffffffffu, -1), vec4(-1));
+    WaterPaths paths;
+    uvec4 pending = uvec4(2, floatBitsToUint(1.5), floatBitsToUint(.2), 0);
+    bool masks = all(equal(resolved_reflection(pending, 11u), uvec4(2, 0, pending.zw))) &&
+                 all(equal(resolved_reflection(pending, 0u), uvec4(3, pending.yzw)));
+    if ((i != 0u || (masks && grid_fixture())) &&
+        water_paths(sample_ray.direction_max.xyz, surface, wave, paths)) {
+        result.reflected = marker(p, paths.reflected, RT10_RAY_MIN, sample_ray.direction_max.w);
+        if (!paths.total_internal_reflection)
+            result.transmitted = marker(p, paths.transmitted, RT10_RAY_MIN, sample_ray.direction_max.w);
+        float wet_length = paths.entering ? result.transmitted.distance : result.reflected.distance;
+        result.optics = vec4(water_transmittance(vec3(.1, .2, .4), max(0, wet_length)), paths.fresnel);
+    }
+    results[i] = result;
+}

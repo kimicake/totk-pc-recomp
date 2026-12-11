@@ -12,7 +12,7 @@ const float MAX_DISTANCE = 20.0;
 const uint BUILD_BOUNDS = 0x80000000u;
 const uint NO_DIAGNOSTICS = 0x40000000u;
 
-#ifndef RT09_WORK_BINDING
+#if !defined(RT09_WORK_BINDING) && !defined(RT10_WORK_BINDING)
 layout(std430, binding = 13) buffer Work {
     uint count;
     uint covered_pixels;

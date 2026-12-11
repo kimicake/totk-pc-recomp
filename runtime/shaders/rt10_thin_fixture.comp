@@ -1,0 +1,50 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+#include "rt10_thin.glsl"
+
+layout(local_size_x = 32) in;
+layout(binding = 0) uniform accelerationStructureEXT scene;
+struct Request {
+    vec4 origin_thickness;
+    vec4 incident_range;
+    uvec4 type;
+};
+struct Hit { uint primitive; float distance; };
+struct Result {
+    Hit reflected, transmitted;
+    vec4 optics;
+};
+layout(std430, binding = 1) writeonly buffer Results { Result results[]; };
+layout(std430, binding = 2) readonly buffer Rays { Request rays[]; };
+
+Hit first_hit(vec3 p, vec3 d, float range) {
+    if (range < .005) return Hit(0xffffffffu, -1);
+    rayQueryEXT ray;
+    rayQueryInitializeEXT(ray, scene, gl_RayFlagsOpaqueEXT, 0xff, p, .005, d, range);
+    while (rayQueryProceedEXT(ray)) {}
+    if (rayQueryGetIntersectionTypeEXT(ray, true) == gl_RayQueryCommittedIntersectionTriangleEXT)
+        return Hit(rayQueryGetIntersectionPrimitiveIndexEXT(ray, true), rayQueryGetIntersectionTEXT(ray, true));
+    return Hit(0xffffffffu, -1);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= rays.length() || i >= results.length()) return;
+    Request ray = rays[i];
+    vec3 p = ray.origin_thickness.xyz;
+    vec3 direction = ray.incident_range.xyz;
+    float thickness = ray.origin_thickness.w;
+    float limit = ray.incident_range.w;
+    Result result = Result(Hit(0xffffffffu, -1), Hit(0xffffffffu, -1), vec4(-1));
+    ThinPaths paths;
+    if (thin_paths(ray.type.x, direction, vec3(0, 1, 0), thickness, 1.5, vec3(.1, .2, .4), paths)) {
+        result.reflected = first_hit(p, paths.reflected, limit);
+        // Geometry before the far face invalidates the sheet model.
+        float inside = length(paths.exit_offset);
+        if (inside < limit && first_hit(p, paths.exit_offset / inside, inside).primitive == 0xffffffffu)
+            result.transmitted = first_hit(p + paths.exit_offset, paths.transmitted, limit - inside);
+        result.optics = vec4(paths.transmittance, paths.fresnel);
+    }
+    results[i] = result;
+}

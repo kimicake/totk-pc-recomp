@@ -316,7 +316,11 @@ void rt_frame_presented(const tex_t *t, uint64_t n) {
     series_shot(t, n);
     int64_t w = cfg->seconds ? frame_step_world_us() : -1;
     if (w < 0 || (double)w < cfg->seconds * 1e6) return;
-    if (cfg->shot) save_shot(t, cfg->shot);
+    if (cfg->shot) {
+        save_shot(t, cfg->shot);
+        if (cfg_get("TOTK_RT10_FIXTURE_VIEW"))
+            rt_log("boot: fixture screenshot at world %lld us", (long long)w);
+    }
     GfxStats g = gfx_stats();
     rt_logf("boot: frames %llu presented (nvn calls %llu, distinct %llu, unimplemented %llu, validation errors %llu, "
            "shader failures %llu, draws skipped %llu)\n", (unsigned long long)g.frames,

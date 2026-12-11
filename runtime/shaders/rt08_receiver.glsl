@@ -1,8 +1,16 @@
+#ifndef RT08_RECEIVER_CLASS
+#define RT08_RECEIVER_CLASS 0
+#endif
+
 const ivec2 SIZE = ivec2(1600, 896);
 
 bool screen_receiver(ivec2 pixel, vec4 projection, vec4 clip_depth,
                      out vec3 p, out vec3 n, out float roughness) {
+#if RT08_RECEIVER_CLASS != 0
+    if (int(round(texelFetch(classes, pixel, 0).r * 255)) != RT08_RECEIVER_CLASS) return false;
+#else
     if (texelFetch(classes, pixel, 0).r != 0) return false;
+#endif
     float linear = texelFetch(linear_depth, pixel, 0).r;
     float raster = texelFetch(device_depth, pixel, 0).r;
     float z = fma(linear, projection.w - projection.z, projection.z);
