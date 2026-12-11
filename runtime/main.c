@@ -16,6 +16,8 @@
 //     --probe-rt09-gi    diffuse radiance and coverage fixture with TOTK_VK_RAY_QUERY=1
 //     --probe-rt10-water  water interface fixture with TOTK_VK_RAY_QUERY=1
 //     --probe-rt10-thin   thin transmission fixture with TOTK_VK_RAY_QUERY=1
+//     --probe-rt11-fog   synthetic volume shadow fixture with TOTK_VK_RAY_QUERY=1
+//     --probe-rt11-caustic  synthetic pool fixture with TOTK_VK_RAY_QUERY=1
 //     --probe-ray-query  synthetic Vulkan ray queries with TOTK_VK_RAY_QUERY=1; needs no game files
 //     --probe-astc      the compute ASTC decoder against astc_decode_ldr; needs no game files
 //     --probe-movie     host VP9 movie::Decoder on one RomFS movie; skips without game data
@@ -621,7 +623,7 @@ static int usage(const char *argv0) {
     fprintf(stderr, "usage: %s [--exefs DIR] [--romfs DIR] [--profile DIR] [--selftest | --probe-loader | "
                     "--probe-cfg | --probe-dpi | --probe-mods | --probe-playtime | --probe-kernel | --probe-ipc | --probe-services | --probe-fs | --probe-gfx-abi | "
                     "--probe-nvn | --probe-nvn-tex | --probe-window | --probe-shader | --probe-vkmem | "
-                    "--probe-vkexec | --probe-vkdevice | --probe-ray-query | --probe-ray-scene | --probe-rt08-hit | --probe-rt09-gi | --probe-rt10-water | --probe-rt10-thin | --probe-astc | --probe-movie | --probe-crash-call | --probe-crash-null | --probe-discord | "
+                    "--probe-vkexec | --probe-vkdevice | --probe-ray-query | --probe-ray-scene | --probe-rt08-hit | --probe-rt09-gi | --probe-rt10-water | --probe-rt10-thin | --probe-rt11-fog | --probe-rt11-caustic | --probe-astc | --probe-movie | --probe-crash-call | --probe-crash-null | --probe-discord | "
                     "--prepare-shaders | --warm-shaders | --boot | --plugin-init DIR | --seconds S [--shot PNG]]\n", argv0);
     return 2;
 }
@@ -765,6 +767,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "--probe-rt09-gi")) return probe_rt09_gi();
     if (!strcmp(mode, "--probe-rt10-water")) return probe_rt10_water();
     if (!strcmp(mode, "--probe-rt10-thin")) return probe_rt10_thin();
+    if (!strcmp(mode, "--probe-rt11-fog")) return probe_rt11_fog();
+    if (!strcmp(mode, "--probe-rt11-caustic")) return probe_rt11_caustic();
     if (!strcmp(mode, "--probe-movie")) return probe_movie();
     if (!strcmp(mode, "--prepare-shaders")) return vk_pipeline_prepare_shaders();
     if (!strcmp(mode, "--warm-shaders")) return vk_pipeline_warm_shaders();

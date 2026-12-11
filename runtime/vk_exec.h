@@ -354,6 +354,7 @@ int vk_scene_capture_draw(VkExec *ex, const VkPipeState *state, const p_draw_idx
                            const VkSceneVertexInput *joints);
 int vk_scene_capture_pass_end(VkExec *ex, unsigned pass);
 void vk_scene_capture_finish(const char *directory);
+void vk_scene_capture_write(const char *directory);
 
 #define VK_SUN_MAX_DRAWS 1024u
 #define VK_SUN_MAX_TRIANGLES 262144u
@@ -393,12 +394,24 @@ void vk_dump_rt10_opaque_color(VkExec *ex, const GfxShader *vs, const GfxShader 
 void vk_dump_rt10_interface_before(VkExec *ex, const GfxShader *vs, const GfxShader *fs);
 VkBuffer vk_rt10_copy_opaque_guide(VkExec *ex, const VkImage images[4], VkImage depth);
 int vk_rt10_prepare_glass(void);
+int vk_rt11_solar_prepare(int mode);
+void vk_rt11_solar_record(VkExec *ex, const VkRt08Lighting *lighting,
+                          VkImageView native_sun, const float camera[45 * 4], const float solar[3], int mode);
+void vk_rt11_solar_save(const char *directory);
+int vk_rt11_solar_clear_coverage(VkExec *ex, int mode);
+int vk_rt11_solar_has_coverage(const VkExec *ex);
+int vk_rt11_solar_claim_coverage(const VkExec *ex);
+VkDescriptorBufferInfo vk_rt11_solar_coverage_binding(void);
+const GfxShader *vk_rt11_sunlight_shader(VkExec *ex, const VkPipeState *state, VkViewport viewport,
+                                         const p_draw_idx *packet, int capture);
+VkDescriptorBufferInfo vk_rt11_caustic_binding(const VkExec *ex);
 int vk_rt10_glass_snapshot(VkExec *ex, VkImage device_depth);
 void vk_rt10_glass_trace(VkExec *ex, const VkImageView views[9], const float params[12]);
 void vk_rt10_glass_save(const char *directory);
 void vk_rt08_save_hits(const char *directory);
 void vk_rt09_save_history(const char *directory, unsigned step, uint64_t present);
-uint32_t *vk_rt10_water_spirv(const uint32_t *source, size_t words, size_t *written);
+uint32_t *vk_rt11_sunlight_spirv(const uint32_t *source, size_t words, size_t *written);
+uint32_t *vk_rt10_water_spirv(const uint32_t *source, size_t words, size_t *written, int caustics);
 uint32_t *vk_rt08_reflection_spirv(const uint32_t *source, size_t words, size_t *written);
 uint32_t *vk_rt09_diffuse_spirv(const uint32_t *source, size_t words, size_t *written, int proof);
 int vk_rt09_fragment_proof(void);
@@ -406,10 +419,24 @@ void vk_rt09_composite_end(VkExec *ex);
 VkDescriptorBufferInfo vk_rt08_pixel_binding(void);
 const GfxShader *vk_rt08_reflection_shader(VkExec *ex, const VkPipeState *state,
                                            const p_draw_idx *packet, VkViewport viewport);
-int vk_rt08_reflection_bound(VkExec *ex);
+int vk_rt08_reflection_bound(VkExec *ex, int caustics);
 int vk_rt09_prepare_pipelines(void);
 int vk_sun_shadow_prepare(void);
-extern int vk_rt07_local;
+extern int vk_rt07_local, vk_rt11_fog_geometry, vk_rt11_fog_visual, vk_rt11_fog_audit;
+int vk_rt11_fog_camera_matches(const float view[12], const float other[12]);
+void vk_rt11_fog_record_scene(VkExec *ex, const float view[12], const float eye[3]);
+VkDescriptorBufferInfo vk_rt11_fog_binding(void);
+int vk_rt11_fog_clear_grid(VkExec *ex);
+int vk_rt11_fog_bound(VkExec *ex);
+int vk_rt11_fog_publish(VkExec *ex, const float light[3], const float eye[3]);
+void vk_rt11_fog_finish(VkExec *ex);
+void vk_rt11_fog_save(const char *directory, unsigned frame);
+enum { VK_RT11_PASS_GRID, VK_RT11_PASS_FOG, VK_RT11_PASS_WATER, VK_RT11_PASS_SUNLIGHT,
+       VK_RT11_PASS_GRID_CLEAR, VK_RT11_PASS_FOG_HEADER, VK_RT11_PASS_SUN_CLEAR, VK_RT11_PASS_COUNT };
+void vk_rt11_native_times_prepare(void);
+void vk_rt11_native_times_begin_frame(VkExec *ex);
+void vk_rt11_native_times_mark(VkExec *ex, unsigned pass, int end);
+const GfxShader *vk_rt11_fog_shader(VkExec *ex, const VkPipeState *state, VkViewport viewport);
 uint32_t *vk_rt07_light_spirv(const uint32_t *source, size_t words, uint16_t binding, size_t *result_words);
 VkDescriptorBufferInfo vk_rt07_scene_binding(void);
 int vk_rt07_scene_built(void);

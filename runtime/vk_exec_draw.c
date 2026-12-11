@@ -1890,7 +1890,8 @@ static void tex_info_full(VkExec *ex, const GfxShaderRes *r, uint64_t h, int sto
         if (img && storage) {
             vk_texture_storage_bound_locked(img);
             // Use the image selected for this descriptor while the slot remains locked.
-            if (view && (r->flags & 4) && vk_dump_armed && (vk_rt05_shadows || vk_rt07_local || vk_rt08_screen))
+            if (view && (r->flags & 4) && vk_dump_armed &&
+                (vk_rt05_shadows || vk_rt07_local || vk_rt08_screen || vk_rt11_fog_geometry))
                 vk_dump_lighting_image_write(ex, img, 0, 0);
         }
         if (img && !storage && ex->nfbl && in_fbl(ex, img->image)) layout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
@@ -2961,7 +2962,8 @@ static int bind_resources(VkExec *ex, const VkPipeInfo *info, const uint64_t *bg
         for (uint32_t i = 0; i < info->n_bindings; i++) n += info->bindings[i].count ? info->bindings[i].count : 1;
         memcpy(D->BI.old, d, n * sizeof *d), memcpy(D->BI.mold, meta, n * sizeof *meta);
     }
-    VkDescSlot *sun_desc = NULL, *coverage_desc = NULL, *reflection_desc = NULL;
+    VkDescSlot *sun_desc = NULL, *coverage_desc = NULL, *reflection_desc = NULL, *fog_desc = NULL;
+    VkDescSlot *caustics_desc = NULL;
     uint64_t sun_texture = 0;
     uint32_t sun_binding = 0, sun_set = 0;
     uint32_t nd = 0;
@@ -3045,6 +3047,17 @@ static int bind_resources(VkExec *ex, const VkPipeInfo *info, const uint64_t *bg
             } else if (r->slot == GFX_SSBO_RT08_PIXELS) {
                 reflection_desc = o;
                 o->buffer = zero_info(vk_rt09_diffuse ? 32 : 16);
+            } else if (r->slot == GFX_SSBO_RT11_CAUSTICS) {
+                caustics_desc = o;
+                o->buffer = zero_info(16);
+            } else if (r->slot == GFX_SSBO_RT11_SUN_COVERAGE) {
+                o->buffer = vk_rt11_solar_coverage_binding();
+            } else if (r->slot == GFX_SSBO_RT11_FOG) {
+                if (ex->pass_w == 200) o->buffer = vk_rt11_fog_binding();
+                else {
+                    fog_desc = o;
+                    o->buffer = zero_info(32);
+                }
             } else {
                 for (uint32_t k = 0; k < cnt; k++) BI_CUR(k), o[k].buffer = ssbo_info(ex, st, r, r->flags & 1);
             }
@@ -3116,10 +3129,17 @@ static int bind_resources(VkExec *ex, const VkPipeInfo *info, const uint64_t *bg
     }
     int rt05_bound = 0;
     if (reflection_desc) {
-        if (vk_rt08_reflection_bound(ex)) {
-            reflection_desc->buffer = vk_rt08_pixel_binding();
+        VkDescriptorBufferInfo caustics = caustics_desc ? vk_rt11_caustic_binding(ex) : (VkDescriptorBufferInfo){0};
+        if (vk_rt08_reflection_bound(ex, caustics.buffer != VK_NULL_HANDLE)) {
+            VkDescriptorBufferInfo transport = vk_rt08_pixel_binding();
+            if (transport.buffer) reflection_desc->buffer = transport;
+            if (caustics.buffer) caustics_desc->buffer = caustics;
             if (vk_rt09_diffuse) rt05_bound = VK_RT05_COVERED;
         }
+        D->RS.volatile_ = 1;
+    }
+    if (fog_desc) {
+        if (vk_rt11_fog_bound(ex)) fog_desc->buffer = vk_rt11_fog_binding();
         D->RS.volatile_ = 1;
     }
     // The composite's filter constants must come from this draw's finished descriptor build.
@@ -3893,6 +3913,36 @@ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart, const 
                 sp = &s;
                 pg_hit = D->B.st_pm = 0;
                 rt07_point = 1;
+            }
+        }
+    }
+    if (vk_rt11_fog_geometry && (capture || vk_rt03_warm) && !capture_pipe) {
+        const GfxShader *fog = vk_rt11_fog_shader(ex, sp, draw_viewport(ex));
+        if (fog) {
+            VkPipeState variant = *sp;
+            variant.fs = fog;
+            VkPipeline ready = vk_rt03_timing ? vk_pipeline_graphics_capture(&variant, &capture_info, 1) :
+                                                vk_pipeline_graphics(&variant, &capture_info);
+            if (ready && capture) {
+                capture_pipe = ready;
+                s = variant;
+                sp = &s;
+                pg_hit = D->B.st_pm = 0;
+            }
+        }
+    }
+    if (vk_rt08_screen && !capture_pipe && (capture ? verified_packet : vk_rt03_warm)) {
+        const GfxShader *sunlight = vk_rt11_sunlight_shader(ex, sp, draw_viewport(ex), indexed, capture);
+        if (sunlight) {
+            VkPipeState variant = *sp;
+            variant.fs = sunlight;
+            VkPipeline ready = vk_rt03_timing ? vk_pipeline_graphics_capture(&variant, &capture_info, 1) :
+                                                vk_pipeline_graphics(&variant, &capture_info);
+            if (ready && capture && vk_rt11_solar_claim_coverage(ex)) {
+                capture_pipe = ready;
+                s = variant;
+                sp = &s;
+                pg_hit = D->B.st_pm = 0;
             }
         }
     }

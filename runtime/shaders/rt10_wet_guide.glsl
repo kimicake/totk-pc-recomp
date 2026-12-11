@@ -1,7 +1,10 @@
 #ifndef RT10_WET_GUIDE_GLSL
 #define RT10_WET_GUIDE_GLSL
 
-layout(std430, binding = 15) readonly buffer OpaqueGuide { uint opaque_guide[]; };
+#ifndef RT10_OPAQUE_BINDING
+#define RT10_OPAQUE_BINDING 15
+#endif
+layout(std430, binding = RT10_OPAQUE_BINDING) readonly buffer OpaqueGuide { uint opaque_guide[]; };
 
 const ivec2 OPAQUE_SIZE = SIZE / 2;
 const int OPAQUE_PIXELS = OPAQUE_SIZE.x * OPAQUE_SIZE.y;

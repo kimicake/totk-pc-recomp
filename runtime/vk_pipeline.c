@@ -208,14 +208,16 @@ static void cache_load(VkCtx *c) {
             size = 0;
         }
     }
-    rt_log("vk_pipeline: cache input: %zu bytes", size);
-    if (size) rt_log("vk_pipeline: cache read: %.1f MB", (double)size / 1e6);
     VkPipelineCacheCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = size,
                                     .pInitialData = size ? data : NULL};
     if (vkCreatePipelineCache(c->device, &ci, NULL, &P.cache) != VK_SUCCESS) {
+        if (size) rt_log("vk_pipeline: driver rejected cache input, starting empty");
         ci.initialDataSize = 0, ci.pInitialData = NULL;
         if (vkCreatePipelineCache(c->device, &ci, NULL, &P.cache) != VK_SUCCESS) P.cache = VK_NULL_HANDLE;
     }
+    size_t accepted = P.cache ? ci.initialDataSize : 0;
+    rt_log("vk_pipeline: cache input: %zu bytes", accepted);
+    if (accepted) rt_log("vk_pipeline: cache read: %.1f MB", (double)accepted / 1e6);
     free(data);
 }
 

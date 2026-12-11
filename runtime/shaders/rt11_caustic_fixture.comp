@@ -1,0 +1,53 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+#include "rt10_interface.glsl"
+
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
+
+struct Sample {
+    vec4 origin_range;
+    vec4 incident;
+    vec4 normal_energy;
+};
+layout(std430, set = 0, binding = 1) writeonly buffer Results {
+    vec4 results[];
+};
+layout(std430, set = 0, binding = 2) readonly buffer Samples {
+    Sample samples[];
+};
+
+vec4 trace_caustic(Sample path) {
+    vec3 origin = path.origin_range.xyz;
+    float range = min(path.origin_range.w, 2.5);
+    if (!(path.normal_energy.w > 0 && range > RT10_RAY_MIN)) return vec4(0);
+
+    WaterPaths optics;
+    if (!water_paths(path.incident.xyz, vec3(0, 1, 0), path.normal_energy.xyz, optics) ||
+        !optics.entering || optics.total_internal_reflection) return vec4(0);
+
+    rayQueryEXT ray;
+    rayQueryInitializeEXT(ray, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+                          0xff, origin, RT10_RAY_MIN, -path.incident.xyz, 4.0);
+    while (rayQueryProceedEXT(ray)) {}
+    if (rayQueryGetIntersectionTypeEXT(ray, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+        return vec4(0);
+
+    rayQueryInitializeEXT(ray, scene, gl_RayFlagsOpaqueEXT, 0xff,
+                          origin, RT10_RAY_MIN, optics.transmitted, range);
+    while (rayQueryProceedEXT(ray)) {}
+    // Only the first two primitives are the pool floor in this fixture.
+    if (rayQueryGetIntersectionTypeEXT(ray, true) != gl_RayQueryCommittedIntersectionTriangleEXT ||
+        rayQueryGetIntersectionPrimitiveIndexEXT(ray, true) >= 2u) return vec4(0);
+
+    float distance = rayQueryGetIntersectionTEXT(ray, true);
+    vec3 receiver = origin + optics.transmitted * distance;
+    float energy = min(path.normal_energy.w, 1.0) * (1.0 - optics.fresnel) * exp(-.12 * distance);
+    return vec4(receiver, energy);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < samples.length() && i < results.length()) results[i] = trace_caustic(samples[i]);
+}

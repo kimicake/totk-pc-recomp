@@ -130,7 +130,8 @@ static int dynamic_depth_draw(const VkPipeState *state) {
 
 static int rt08_material_shader(const VkExec *ex, uint64_t vs, uint64_t fs) {
     VkRect2D coverage = vk_exec_scissor(ex);
-    return camera_pass(ex) && (vs == SKINNED_CAMERA_VS || (vk_rt08_screen && vs == RIGID_VS)) && fs == 0xd943a4f396b5e2f2ull &&
+    return camera_pass(ex) && (vs == SKINNED_CAMERA_VS ||
+           ((vk_rt08_screen || vk_rt11_fog_geometry) && vs == RIGID_VS)) && fs == 0xd943a4f396b5e2f2ull &&
            ex->pass_ncolor >= 4 && ex->color[1].format == VK_FORMAT_R8G8B8A8_SRGB &&
            ex->color[3].format == VK_FORMAT_R8G8B8A8_UNORM && dynamic_depth_draw(&ex->pipe) &&
            !coverage.offset.x && !coverage.offset.y && coverage.extent.width == ex->pass_w &&
@@ -462,6 +463,57 @@ int vk_scene_capture_pass_end(VkExec *ex, unsigned pass) {
 
 static float sun_dot(const float *a, const float *b) {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+int vk_rt11_fog_camera_matches(const float view[12], const float other[12]) {
+    // Independently formed view transforms can round differently in light and geometry passes.
+    for (unsigned row = 0; row < 3; ++row) {
+        for (unsigned col = 0; col < 3; ++col)
+            if (!(fabsf(view[4 * row + col] - other[4 * row + col]) <= 2e-6f)) return 0;
+        if (!(fabsf(view[4 * row + 3] - other[4 * row + 3]) <= .003f)) return 0;
+    }
+    return 1;
+}
+
+void vk_rt11_fog_record_scene(VkExec *ex, const float view[12], const float eye[3]) {
+    // Fog traces only opaque geometry from the same camera and replay submission.
+    VkSunCaster casters[VK_SUN_MAX_DRAWS];
+    uint32_t draws = 0, triangles = 0;
+    for (unsigned i = 0; i < capture.synced; ++i) {
+        const SceneDraw *d = &capture.draw[i];
+        if (d->fence != ex->fence || !d->material_varyings || d->masked || !d->minus_w ||
+            d->width != 1600 || d->height != 896 || d->viewport.x != 0 || d->viewport.y != 896 ||
+            d->viewport.width != 1600 || d->viewport.height != -896 || d->viewport.minDepth != 0 ||
+            d->viewport.maxDepth != 1 || !vk_rt11_fog_camera_matches(d->camera, view))
+            continue;
+        const float *proj = d->camera + 28;
+        if (!(proj[0] > 0 && proj[5] > 0) || !isfinite(proj[0]) || !isfinite(proj[5]) ||
+            proj[1] || proj[2] || proj[3] || proj[4] || proj[6] || proj[7] ||
+            proj[8] || proj[9] || proj[12] || proj[13] || proj[14] != -1 || proj[15])
+            continue;
+        uint32_t count = (uint32_t)(d->capacity / 192);
+        if (!count || draws == VK_SUN_MAX_DRAWS || count > 32768u - triangles) continue;
+        VkSunCaster *caster = &casters[draws++];
+        *caster = (VkSunCaster){0};
+        for (unsigned row = 0; row < 3; ++row) {
+            float *clip_to_eye = caster->posed_clip_to_eye_rows + row * 4;
+            clip_to_eye[0] = view[row] / proj[0];
+            clip_to_eye[1] = view[row + 4] / proj[5];
+            clip_to_eye[3] = -view[row + 8];
+        }
+        caster->range[0] = triangles;
+        caster->range[1] = count;
+        caster->range[2] = (uint32_t)(d->offset / 16);
+        caster->range[3] = POSITION_BYTES / 4 + i;
+        caster->pose[2] = d->cull;
+        caster->pose[3] = d->front_cw | 4u;
+        triangles += count;
+    }
+    if (!draws) return;
+    float origin[4] = {eye[0], eye[1], eye[2], 0};
+    vk_sun_shadow_record(ex, casters, draws, triangles, triangles, NULL, NULL, capture.buffer,
+                         POSITION_BYTES + DRAW_LIMIT * 4, origin, NULL, NULL, NULL, NULL,
+                         VK_NULL_HANDLE, VK_NULL_HANDLE, NULL);
 }
 
 static int same_mesh(const SceneDraw *a, const SceneDraw *b) {
@@ -834,18 +886,21 @@ void vk_scene_capture_reset(void) {
     capture.topology = capture.range = capture.uniforms = capture.budget = 0;
 }
 
+void vk_scene_capture_write(const char *directory) {
+    if (!capture.buffer) return;
+    int ok = capture.synced == capture.draws &&
+             vmaInvalidateAllocation(vk_ctx()->vma, capture.allocation, 0, VK_WHOLE_SIZE) == VK_SUCCESS &&
+             write_capture(directory);
+    rt_log("%s capture: %s, %u draws, %llu bytes reserved, rejected %u layout, %u indirect, %u non-indexed, "
+           "%u topology, %u range, %u uniforms, %u budget",
+           vk_rt08_capture ? "rt08" : "rt02", ok ? "written" : "failed", capture.draws, (unsigned long long)capture.used, capture.layout,
+           capture.indirect, capture.non_indexed, capture.topology, capture.range, capture.uniforms, capture.budget);
+}
+
 void vk_scene_capture_finish(const char *directory) {
     vk_sun_shadow_release();
     if (!capture.buffer) return;
-    if (directory) {
-        int ok = capture.synced == capture.draws &&
-                 vmaInvalidateAllocation(vk_ctx()->vma, capture.allocation, 0, VK_WHOLE_SIZE) == VK_SUCCESS &&
-                 write_capture(directory);
-        rt_log("%s capture: %s, %u draws, %llu bytes reserved, rejected %u layout, %u indirect, %u non-indexed, "
-               "%u topology, %u range, %u uniforms, %u budget",
-               vk_rt08_capture ? "rt08" : "rt02", ok ? "written" : "failed", capture.draws, (unsigned long long)capture.used, capture.layout,
-               capture.indirect, capture.non_indexed, capture.topology, capture.range, capture.uniforms, capture.budget);
-    }
+    if (directory) vk_scene_capture_write(directory);
     vmaDestroyBuffer(vk_ctx()->vma, capture.buffer, capture.allocation);
     capture.buffer = VK_NULL_HANDLE;
 }

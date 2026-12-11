@@ -1,0 +1,218 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D device_depth;
+layout(binding = 1) uniform sampler2D linear_depth;
+layout(binding = 2) uniform sampler2D classes;
+layout(binding = 3) uniform sampler2D packed_normal;
+layout(binding = 4) uniform sampler2D native_sunlight;
+layout(std430, binding = 5) buffer CausticPaths { uvec4 results[]; };
+layout(std430, binding = 7) readonly buffer SunCoverage { uint native_sun_writes[]; };
+
+layout(push_constant) uniform Camera {
+    vec4 projection;
+    vec4 clip_depth;
+    vec4 world_from_view[3];
+    vec4 sunlight;
+    vec4 sunlight_rgb;
+} pc;
+
+#define RT08_RECEIVER_CLASS 51
+#include "rt08_receiver.glsl"
+#include "rt10_interface.glsl"
+#include "rt10_grid.glsl"
+
+const float WET_LIMIT = 6.0;
+const vec3 UP = vec3(0, 1, 0);
+
+mat3 view_from_world() {
+    return mat3(pc.world_from_view[0].xyz, pc.world_from_view[1].xyz, pc.world_from_view[2].xyz);
+}
+
+bool interface_sample(ivec2 pixel, out vec3 p, out vec3 wave) {
+    vec3 view_p, view_wave;
+    float roughness;
+    if (!screen_receiver(pixel, pc.projection, pc.clip_depth, view_p, view_wave, roughness))
+        return false;
+    mat3 world_from_view = transpose(view_from_world());
+    p = world_from_view * view_p;
+    wave = world_from_view * view_wave;
+    return wave.y >= .95;
+}
+
+vec2 screen_point(vec3 world_p) {
+    vec3 v = view_from_world() * world_p;
+    return (v.xy * pc.projection.xy / -v.z * vec2(.5, -.5) + .5) * vec2(SIZE);
+}
+
+bool covered_water(ivec2 from, vec3 surface, vec3 hit) {
+    vec3 projected_interface = vec3(hit.x, surface.y, hit.z);
+    if (!((view_from_world() * projected_interface).z < -pc.projection.z)) return false;
+    RayGrid walk;
+    if (!ray_grid(vec2(from) + .5, screen_point(projected_interface), SIZE, walk)) return false;
+    for (int i = 0; i < 128; ++i) {
+        vec3 p, wave;
+        if (!interface_sample(walk.cell, p, wave) || !(abs(p.y - surface.y) < .025)) return false;
+        if (all(equal(walk.cell, walk.last))) return true;
+        ray_grid_step(walk);
+    }
+    return false;
+}
+
+#define RT10_OPAQUE_BINDING 6
+#include "rt10_wet_guide.glsl"
+
+bool lit_tile(ivec2 pixel) {
+    ivec2 tile = pixel / 2;
+    if (native_sun_writes[tile.y * 800 + tile.x] == 0 ||
+        !(texelFetch(native_sunlight, tile, 0).a >= 250.0 / 255.0)) return false;
+    ivec2 a = tile * 2;
+    return int(round(texelFetch(classes, a, 0).r * 255)) == RT08_RECEIVER_CLASS &&
+           int(round(texelFetch(classes, a + ivec2(1, 0), 0).r * 255)) == RT08_RECEIVER_CLASS &&
+           int(round(texelFetch(classes, a + ivec2(0, 1), 0).r * 255)) == RT08_RECEIVER_CLASS &&
+           int(round(texelFetch(classes, a + ivec2(1, 1), 0).r * 255)) == RT08_RECEIVER_CLASS;
+}
+
+bool solar_hit(ivec2 pixel, vec3 p, vec3 direction, float depth_guess,
+               out vec3 hit, out float distance) {
+    mat3 to_view = view_from_world();
+    vec3 start = to_view * p;
+    vec3 ray = to_view * direction;
+    vec2 guess = projected_texel(start + ray * (depth_guess / -direction.y));
+    if (!all(greaterThanEqual(guess, vec2(.5))) || !all(lessThan(guess, vec2(OPAQUE_SIZE) - .5)))
+        return false;
+    ivec2 a = ivec2(floor(guess - .5));
+    ivec2 b = a + ivec2(1, 0), c = a + ivec2(0, 1), d = a + ivec2(1, 1);
+    vec4 z = vec4(opaque_z(a), opaque_z(b), opaque_z(c), opaque_z(d));
+    float lo = min(min(z.x, z.y), min(z.z, z.w));
+    float hi = max(max(z.x, z.y), max(z.z, z.w));
+    if (!(lo > 0 && hi - lo < .12)) return false;
+    vec3 va = opaque_vertex(a, z.x), vb = opaque_vertex(b, z.y);
+    vec3 vc = opaque_vertex(c, z.z), vd = opaque_vertex(d, z.w);
+    distance = min(opaque_triangle(start, ray, va, vb, vc), opaque_triangle(start, ray, vb, vd, vc));
+    if (!(distance < WET_LIMIT)) return false;
+    hit = p + direction * distance;
+    float depth = p.y - hit.y;
+    return depth > .014 && depth < .16 && wet_opaque_visible(start, start + ray * distance) &&
+           covered_water(pixel, p, hit);
+}
+
+bool local_gain(vec3 p, vec3 hit, vec3 incoming, out float gain) {
+    const float size = .02;
+    const vec3 offsets[4] = vec3[4](vec3(-1, 0, 0), vec3(1, 0, 0), vec3(0, 0, -1), vec3(0, 0, 1));
+    vec2 landing[4];
+    for (int i = 0; i < 4; ++i) {
+        vec3 surface = p + size * offsets[i];
+        vec3 view_surface = view_from_world() * surface;
+        if (!(view_surface.z < -pc.projection.z)) return false;
+        vec2 xy = screen_point(surface);
+        if (!all(greaterThanEqual(xy, vec2(1))) || !all(lessThan(xy, vec2(SIZE) - 1))) return false;
+        ivec2 pixel = ivec2(xy);
+        vec3 measured, wave;
+        WaterPaths paths;
+        if (!lit_tile(pixel) || !interface_sample(pixel, measured, wave) ||
+            !(abs((view_from_world() * measured).z - view_surface.z) < .05) ||
+            !water_paths(incoming, UP, wave, paths) || !(paths.transmitted.y < -.05))
+            return false;
+        landing[i] = surface.xz + paths.transmitted.xz * ((hit.y - surface.y) / paths.transmitted.y);
+    }
+    vec2 across = landing[1] - landing[0], along = landing[3] - landing[2];
+    float area = across.x * along.y - across.y * along.x;
+    // Flat refraction translates all four samples by the same offset.
+    const float flat_area = 4 * size * size;
+    if (!(area > flat_area * .5 && area < flat_area * 2)) return false;
+    gain = flat_area / area;
+    return true;
+}
+
+bool solar_interface(vec3 surface, vec3 incoming, out ivec2 pixel, out vec3 ray, out float transmission) {
+    if (!((view_from_world() * surface).z < -pc.projection.z)) return false;
+    vec2 xy = screen_point(surface);
+    if (!all(greaterThanEqual(xy, vec2(1))) || !all(lessThan(xy, vec2(SIZE) - 1))) return false;
+    pixel = ivec2(xy);
+    vec3 measured, wave;
+    WaterPaths paths;
+    if (!lit_tile(pixel) || !interface_sample(pixel, measured, wave) ||
+        !(abs((view_from_world() * (measured - surface)).z) < .05) ||
+        !water_paths(incoming, UP, wave, paths) || !(paths.transmitted.y < -.05))
+        return false;
+    ray = paths.transmitted;
+    transmission = 1 - paths.fresnel;
+    return true;
+}
+
+bool camera_solar_path(ivec2 pixel, vec3 p, vec3 wave, vec3 incoming,
+                       out vec3 source, out vec3 hit, out float distance, out vec4 refraction,
+                       out float solar_transmission) {
+    WaterPaths camera_paths, flat_solar;
+    vec2 range;
+    float camera_distance;
+    uint donor;
+    if (!water_paths(normalize(p), UP, wave, camera_paths) ||
+        !(camera_paths.transmitted.y < -.05) ||
+        !shore_range(pixel, p.y, -(view_from_world() * p).z, range) ||
+        !native_transmission(pixel, p, camera_paths, range, refraction, camera_distance, donor) ||
+        !water_paths(incoming, UP, UP, flat_solar))
+        return false;
+    vec3 receiver = p + camera_paths.transmitted * camera_distance;
+    float depth = p.y - receiver.y;
+    if (!(depth > .014 && depth < .16)) return false;
+
+    // Solve the source on the measured interface, then prove it hits the same native terrain as the camera ray.
+    vec3 ray = flat_solar.transmitted;
+    ivec2 source_pixel;
+    for (int step = 0; step < 3; ++step) {
+        source = receiver + ray * (depth / ray.y);
+        if (!solar_interface(source, incoming, source_pixel, ray, solar_transmission)) return false;
+    }
+    source = receiver + ray * (depth / ray.y);
+    return solar_interface(source, incoming, source_pixel, ray, solar_transmission) &&
+           solar_hit(source_pixel, source, ray, depth, hit, distance) &&
+           length(hit - receiver) <= .005;
+}
+
+void main() {
+    bool shade = pc.sunlight.w == 2;
+    ivec2 extent = shade ? SIZE : OPAQUE_SIZE;
+    ivec2 sample_pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(sample_pixel, extent))) return;
+    uint index = uint(sample_pixel.y * extent.x + sample_pixel.x);
+    results[index] = uvec4(0);
+    vec3 incoming = pc.sunlight.xyz;
+    ivec2 pixel = shade ? sample_pixel : sample_pixel * 2;
+    if (any(lessThan(pixel, ivec2(1))) || any(greaterThanEqual(pixel, SIZE - 1))) return;
+    if (!(incoming.y < -.05) || !lit_tile(pixel)) return;
+    vec3 p, wave, source, hit;
+    vec4 refraction = vec4(0);
+    float distance, gain, solar_transmission = 0;
+    if (!interface_sample(pixel, p, wave)) return;
+    if (pc.sunlight.w != 0) {
+        if (!camera_solar_path(pixel, p, wave, incoming, source, hit, distance, refraction, solar_transmission)) return;
+    } else {
+        WaterPaths path;
+        vec2 range;
+        if (!water_paths(incoming, UP, wave, path) || !(path.transmitted.y < -.05) ||
+            !shore_range(pixel, p.y, -(view_from_world() * p).z, range) ||
+            !solar_hit(pixel, p, path.transmitted, range.y, hit, distance))
+            return;
+        source = p;
+    }
+    if (!local_gain(source, hit, incoming, gain)) return;
+    if (!shade) {
+        results[index] = floatBitsToUint(vec4(gain, distance, source.y - hit.y, 1));
+        return;
+    }
+
+    // Redistribute only a bounded part of the native shallow receiver's energy about the flat footprint.
+    // A bright guide also contains indirect light, so cap the correction by the verified direct source.
+    vec3 incident = pc.sunlight_rgb.rgb * (-incoming.y * solar_transmission) *
+                    water_transmittance(vec3(.28, .09, .025), distance);
+    vec3 direct_part = min(refraction.rgb, incident * refraction.a);
+    float modulation = clamp(gain - 1, -.02, .02);
+    vec3 correction = direct_part * modulation;
+    if (any(notEqual(correction, vec3(0)))) {
+        results[index] = floatBitsToUint(vec4(correction, 1));
+        atomicAdd(results[SIZE.x * SIZE.y].x, 1);
+    }
+}

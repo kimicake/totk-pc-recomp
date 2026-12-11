@@ -93,7 +93,7 @@ const uint32_t *gfx_shader_spirv(const GfxShader *s, uint64_t *words);
 // never freed; its key is the sha256 of both. NULL when the SPIR-V is malformed.
 const GfxShader *gfx_shader_own(const uint32_t *spirv, uint64_t words, const char *res_json);
 const GfxShader *gfx_shader_capture_variant(const GfxShader *source, const uint32_t *spirv, size_t words);
-enum { GFX_SSBO_RT05_COVERAGE = -2, GFX_SSBO_RT07_SCENE = -3, GFX_SSBO_RT08_PIXELS = -4 };
+enum { GFX_SSBO_RT05_COVERAGE = -2, GFX_SSBO_RT07_SCENE = -3, GFX_SSBO_RT08_PIXELS = -4, GFX_SSBO_RT11_FOG = -5, GFX_SSBO_RT11_CAUSTICS = -6, GFX_SSBO_RT11_SUN_COVERAGE = -7 };
 const GfxShader *gfx_shader_storage_variant(const GfxShader *source, const uint32_t *spirv, size_t words,
                                             uint16_t binding, int slot, int writes);
 // vk_hdr.c: with TOTK_HDR=1, replaces a fragment shader's SPIR-V (malloc'd, *words long) by the HDR tonemap when it is
@@ -115,6 +115,9 @@ typedef struct {
     uint16_t count;             // descriptors (array length)
     uint8_t separate;           // TEX: texture and sampler handles are separate
 } GfxShaderRes;
+
+const GfxShader *gfx_shader_variant_with_storage(const GfxShader *source, const uint32_t *spirv, size_t words,
+                                                 const GfxShaderRes *storage, unsigned storage_count);
 typedef struct { uint8_t type, comps, packed; } GfxShaderIo;   // GFX_TYPE_*, components, 1 with a Component decoration
 int gfx_shader_stage(const GfxShader *s);                   // GFX_STAGE_VS, GFX_STAGE_FS or GFX_STAGE_CS
 int gfx_shader_resources(const GfxShader *s, int kind, const GfxShaderRes **res);   // count of GFX_RES_* kind; array in *res

@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BIN = Path(r'C:\msys64\ucrt64\bin')   # Windows; elsewhere glslc and spirv-val come from PATH
 WIN = os.name == 'nt'
 TARGET = 'vulkan1.1'
-TARGETS = {'ray_query.comp': 'vulkan1.2', 'ray_scene.comp': 'vulkan1.2', 'rt08_hit.comp': 'vulkan1.2', 'rt10_fixture.comp': 'vulkan1.2', 'rt10_glass.comp': 'vulkan1.2', 'rt10_thin_fixture.comp': 'vulkan1.2', 'rt10_water.comp': 'vulkan1.2', 'rt10_water_scan.comp': 'vulkan1.2', 'rt09_fixture.comp': 'vulkan1.2', 'rt09_diffuse.comp': 'vulkan1.2', 'rt09_reconstruct.comp': 'vulkan1.2', 'rt08_scene.comp': 'vulkan1.2', 'rt08_reflection.comp': 'vulkan1.2', 'rt08_reflection_scan.comp': 'vulkan1.2', 'sun_visibility.comp': 'vulkan1.2'}   # SPIR-V 1.4 or newer for VK_KHR_ray_query
+TARGETS = {'ray_query.comp': 'vulkan1.2', 'ray_scene.comp': 'vulkan1.2', 'rt08_hit.comp': 'vulkan1.2', 'rt11_fog_fixture.comp': 'vulkan1.2', 'rt11_caustic_fixture.comp': 'vulkan1.2', 'rt10_fixture.comp': 'vulkan1.2', 'rt10_glass.comp': 'vulkan1.2', 'rt10_thin_fixture.comp': 'vulkan1.2', 'rt10_water.comp': 'vulkan1.2', 'rt10_water_scan.comp': 'vulkan1.2', 'rt09_fixture.comp': 'vulkan1.2', 'rt09_diffuse.comp': 'vulkan1.2', 'rt09_reconstruct.comp': 'vulkan1.2', 'rt08_scene.comp': 'vulkan1.2', 'rt08_reflection.comp': 'vulkan1.2', 'rt08_reflection_scan.comp': 'vulkan1.2', 'sun_visibility.comp': 'vulkan1.2'}   # SPIR-V 1.4 or newer for VK_KHR_ray_query
 STAGES = {'.comp': 'compute', '.vert': 'vertex', '.frag': 'fragment'}
 
 
@@ -31,6 +31,8 @@ def source_hash(src):
         'rt10_fixture.comp': ('rt10_interface.glsl', 'rt10_grid.glsl', 'rt10_water_mask.glsl'),
         'rt10_water_color.comp': ('rt10_water_mask.glsl',),
         'rt10_thin_fixture.comp': ('rt10_thin.glsl',),
+        'rt11_caustic_fixture.comp': ('rt10_interface.glsl',),
+        'rt11_solar.comp': ('rt08_receiver.glsl', 'rt10_interface.glsl', 'rt10_grid.glsl', 'rt10_wet_guide.glsl'),
         'rt10_glass.comp': ('rt10_thin.glsl', 'rt10_grid.glsl'),
         'rt10_water.comp': ('rt10_water_core.glsl', 'rt08_surface.glsl', 'rt08_sampling.glsl',
                             'rt08_screen.glsl', 'rt08_receiver.glsl', 'rt10_interface.glsl', 'rt10_grid.glsl', 'rt10_wet_guide.glsl'),

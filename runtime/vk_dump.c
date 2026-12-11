@@ -47,7 +47,7 @@
 
 int vk_dump_armed;
 static uint64_t dump_frame, log_from;   // log_from: TOTK_DUMP_LOG, first frame logged to passes.txt without images
-static int64_t geometry_world_us;
+static int64_t geometry_world_us, rt11_timing_until_us;
 static int rt03_capture, rt03_shadows;
 int vk_rt03_ready, vk_rt03_timing, vk_rt03_warm;
 int vk_rt04_capture, vk_rt04_tracking;
@@ -64,6 +64,19 @@ static unsigned rt04_steps, rt04_step;
 static uint64_t rt04_previous_fence;
 static int geometry_started;   // 1: capture buffer ready, -1: capture declined
 static char dir[400];
+static int rt11_fog_samples, rt11_fog_effect, rt11_solar_capture;
+int vk_rt11_fog_visual, vk_rt11_fog_audit;
+static int rt11_fog_raster, rt11_fog_timing_control;
+static unsigned rt11_timed_native_pass = VK_RT11_PASS_COUNT;
+static uint64_t rt11_solar_fence;
+static unsigned rt11_solar_writers;
+static VkImage rt11_solar_image, rt11_solar_depth;
+static uint64_t rt11_solar_depth_fence;
+static unsigned rt11_solar_light_draws;
+static int rt11_solar_depth_pending, rt11_solar_pass_written;
+static float rt11_solar_direction[3];
+static const GfxShader *rt11_solar_writer_variant;
+int vk_rt11_fog_geometry;
 static FILE *passes_f, *images_f;
 static int seq, finished, copied;      // copied: passes and dispatches of the dump frame whose images were copied
 static int skip_runs, dump_ubo;        // TOTK_DUMP_SKIP_RUNS, TOTK_DUMP_UBO (vec4 per block, 0 for none)
@@ -341,12 +354,15 @@ static const char *copy_region(VkExec *ex, VkImage image, VkFormat vf, VkImageAs
     }
     j->map = info.pMappedData, j->bytes = bytes, j->f = f, j->w = w, j->h = h, j->d = d;
     // A completion job can outlive the replay frame that queued it.
-    j->raw_only = (vk_rt05_debug && (!strncmp(name, "rt05-", 5) || !strncmp(name, "rt06-", 5))) ||
-                  (vk_rt10_water && (!strncmp(name, "rt10-glass-", 11) || !strcmp(name, "rt10-opaque-color")));
+    j->raw_only = !strncmp(name, "rt11-fog-sweep-", 15) || (vk_rt05_debug && (!strncmp(name, "rt05-", 5) || !strncmp(name, "rt06-", 5))) ||
+                  (vk_rt10_water && (!strncmp(name, "rt10-glass-", 11) || !strcmp(name, "rt10-opaque-color") ||
+                                    !strcmp(name, "rt11-water-sun")));
     // A compressed material probe needs the original block before the PNG's display mapping.
     int material_block = vk_rt08_capture && w == 1 && h == 1 && d == 1 &&
                          vf == VK_FORMAT_R32G32_UINT && strstr(name, "_blocks");
-    j->raw = j->raw_only || material_block || (vk_dump_geometry_active() && d == 1 &&
+    j->raw = j->raw_only || material_block ||
+             (rt11_fog_samples && w == 400 && h == 224 && d == 1 && vf == VK_FORMAT_R16G16B16A16_SFLOAT) ||
+             (vk_dump_geometry_active() && d == 1 &&
              (((f->vk == VK_FORMAT_D32_SFLOAT || f->vk == VK_FORMAT_R32_SFLOAT) && w == 1600 && h == 896) ||
               (rt03_shadows && (!strcmp(name, "rt03-raster-light") || !strcmp(name, "rt03-corrected-light") ||
                                !strcmp(name, "rt03-ray-status") || !strcmp(name, "rt03-light-material") ||
@@ -510,6 +526,11 @@ static uint64_t frame_now(void) { return __atomic_load_n(&gfx_counters.frames, _
 
 void vk_dump_geometry_prepare(void) {
     if (geometry_started || !geometry_world_us || frame_now() != dump_frame) return;
+    if (rt11_fog_timing_control) {
+        // The raster control records timestamps without enabling transform feedback or building a scene.
+        geometry_started = 2;
+        return;
+    }
     // Frame generation can be enabled after arming the capture.
     if (rt05_burst) {
         vk_rt05_shadows = rt05_mode();
@@ -523,7 +544,12 @@ void vk_dump_geometry_prepare(void) {
         rt_log("rt02 capture: replay settings changed before the capture frame");
         return;
     }
-    geometry_started = (rt05_burst || vk_rt07_local || vk_scene_capture_allocate(rt03_shadows)) ? 1 : -1;
+    geometry_started = (rt05_burst || vk_rt07_local || vk_scene_capture_allocate(rt03_shadows || vk_rt11_fog_geometry)) ? 1 : -1;
+    if (geometry_started == 1 && vk_rt11_fog_geometry && !vk_sun_shadow_prepare()) {
+        rt_log("rt11: GPU fog scene resources unavailable");
+        vk_sun_shadow_release();
+        vk_rt11_fog_geometry = 0;
+    }
     if (geometry_started == 1 && rt03_capture && !vk_rt03_timing && !vk_sun_shadow_mode_prepare()) {
         rt_log("rt03: could not reserve the lighting mode capture");
         rt03_capture = rt03_shadows = 0;
@@ -583,6 +609,11 @@ static uint64_t shader_hash(const GfxShader *s) {
     if (n < 1024) tab[n].s = s, tab[n].h = h, n++;
     return h;
 }
+
+static uint64_t rt11_sunlight_hash(const GfxShader *shader) {
+    return shader && shader == rt11_solar_writer_variant ? 0xbfc6ac5af20e4579ull : shader_hash(shader);
+}
+
 
 // This translated direct-light shader runs depth tests early and has a single return with no discard.
 #define RT05_COMPOSITE_FS 0xf56c3234f86cdd83ull
@@ -2328,7 +2359,7 @@ static int rt10_class_depth_ubo(VkExec *ex) {
 }
 
 static void rt05_material_draw(VkExec *ex, const VkPipeState *state, VkViewport viewport, const p_draw_idx *packet) {
-    int ready = vk_rt10_water ? vk_rt10_transport_ready() : vk_rt03_ready;
+    int ready = vk_rt10_water ? vk_rt10_transport_ready() || vk_rt11_caustic_binding(ex).buffer : vk_rt03_ready;
     if (!ready || !ex->depth.image || ex->fence != rt03_frame.fence ||
         ex->pass_w != 1600 || ex->pass_h != 896 || ex->color[0].image != rt03_frame.scene ||
         ex->depth.format != VK_FORMAT_D16_UNORM || !ex->depth.img || ex->depth.level || ex->depth.base_layer ||
@@ -2501,8 +2532,13 @@ static void rt03_lighting_draw(VkExec *ex, const VkPipeState *state, VkViewport 
     if (ex->pass_w != 800 || ex->pass_h != 448 || ex->pass_ncolor != 8 ||
         ex->color[0].format != VK_FORMAT_R8G8B8A8_UNORM || rt03_light.invalid)
         return;
-    uint64_t fs = shader_hash(state->fs);
+    uint64_t fs = rt11_sunlight_hash(state->fs);
     int known = fs == 0x7ea5ea0fe00fa2a2ull || fs == 0xdb4505863f537878ull || fs == 0xbfc6ac5af20e4579ull;
+    const char *water_sun = known && vk_rt10_water && !vk_rt03_timing ? cfg_get("TOTK_RT11_WATER_SUN") : NULL;
+    if (water_sun && !strcmp(water_sun, "1"))
+        rt_log("rt11: native sun fragment %016llx, mask %#x, blend %#x, depth %d/%d/%d",
+               (unsigned long long)fs, vk_pipeline_target_wmask(state, 0), state->color.blend_en & 1,
+               state->ds.dt, state->ds.dw, state->ds.df);
     if (vk_rt05_shadows && known && !rt05_sunlight_producer(ex, state, viewport, packet, fs)) {
         rt03_light.invalid = 1;
         return;
@@ -2644,12 +2680,26 @@ void vk_dump_rt05_class_drawn(const VkExec *ex, const VkPipeState *state, int tr
 }
 
 static void rt08_image_write(VkImage image);
+static void rt11_fog_grid_write(const VkExec *ex, VkImage image);
 static void rt10_water_image_write(VkImage image);
 static void rt10_opaque_image_write(VkImage image);
 static void rt10_glass_image_write(VkImage image, const VkExec *explicit_write);
 
 void vk_dump_lighting_image_write(const VkExec *ex, const VkTexImage *image, uint32_t level, uint32_t layer) {
     if (!image || ex->chunked || !vk_dump_geometry_active()) return;
+    if (!level && !layer) {
+        rt11_fog_grid_write(ex, image->image);
+        if (rt11_solar_capture) {
+            // Keep the mask certificate across the two passes, including transfers between them.
+            if (image->image == rt11_solar_depth) {
+                rt11_solar_depth = VK_NULL_HANDLE;
+                rt11_solar_image = VK_NULL_HANDLE;
+            }
+            if (image->image == rt11_solar_image) rt11_solar_image = VK_NULL_HANDLE;
+            if (ex->in_pass && (image->image == ex->color[0].image || image->image == ex->depth.image))
+                rt11_solar_pass_written = 1;
+        }
+    }
     if (vk_rt08_screen) rt08_image_write(image->image);
     if (vk_rt10_water) {
         if (image->image == rt03_frame.material_ready) rt03_frame.material_ready = VK_NULL_HANDLE;
@@ -3158,8 +3208,100 @@ static void rt10_glass_pass_end(VkExec *ex) {
     rt_log("rt10: traced verified dispenser interface at world %lld us", (long long)frame_step_world_us());
 }
 
+const GfxShader *vk_rt11_sunlight_shader(VkExec *ex, const VkPipeState *state, VkViewport viewport,
+                                         const p_draw_idx *packet, int capture) {
+    if (!rt11_solar_capture || shader_hash(state->fs) != 0xbfc6ac5af20e4579ull ||
+        ex->pass_ncolor != 8 ||
+        !rt10_image_target(&ex->color[0], VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 800, 448) ||
+        !rt05_sunlight_producer(ex, state, viewport, packet, 0xbfc6ac5af20e4579ull))
+        return NULL;
+    if (capture && (!ex->in_pass || pass_draws != 2 || rt11_solar_light_draws != 2 ||
+        rt11_solar_pass_written || ex->depth.image != rt11_solar_depth || ex->fence != rt11_solar_depth_fence ||
+        !vk_rt11_solar_has_coverage(ex))) return NULL;
+    static int attempted;
+    if (!attempted) {
+        attempted = 1;
+        uint64_t words;
+        size_t patched;
+        const uint32_t *original = gfx_shader_spirv(state->fs, &words);
+        uint32_t *code = vk_rt11_sunlight_spirv(original, (size_t)words, &patched);
+        if (code)
+            rt11_solar_writer_variant = gfx_shader_storage_variant(state->fs, code, patched, 18,
+                                                                   GFX_SSBO_RT11_SUN_COVERAGE, 1);
+        free(code);
+        if (!rt11_solar_writer_variant) rt_log("rt11: native sunlight writer unavailable");
+    }
+    return rt11_solar_writer_variant;
+}
+
+static void rt11_solar_depth_draw(VkExec *ex, const VkPipeState *state, VkViewport viewport,
+                                 const p_draw_idx *packet) {
+    if (pass_draws != 1 || rt11_solar_pass_written || shader_hash(state->vs) != 0xe5b7b53fff4c5a9bull ||
+        !rt10_image_target(&ex->depth, VK_FORMAT_D16_UNORM, VK_IMAGE_ASPECT_DEPTH_BIT, 800, 448) ||
+        !rt07_depth_quad(ex, state, viewport, packet))
+        return;
+
+    const VkTexImage *classes = rt10_classes();
+    vk_texture_lock();
+    int matches = classes && rt05_bound_texture(ex, GFX_STAGE_FS, 0, 1, NULL) == classes &&
+                  rt05_bound_texture(ex, GFX_STAGE_VS, 0, 1, NULL) == classes;
+    vk_texture_unlock();
+    if (!matches) return;
+    rt11_solar_depth = ex->depth.image;
+    rt11_solar_depth_fence = ex->fence;
+    rt11_solar_depth_pending = 1;
+}
+
+static void rt11_solar_capture_draw(VkExec *ex, const VkPipeState *state, VkViewport viewport,
+                                    const p_draw_idx *packet, uint64_t fs) {
+    static const uint64_t order[] = {0x7ea5ea0fe00fa2a2ull, 0xdb4505863f537878ull, 0xbfc6ac5af20e4579ull};
+    if (rt11_solar_pass_written || pass_draws != (int)rt11_solar_light_draws + 1 ||
+        rt11_solar_light_draws >= sizeof order / sizeof *order || fs != order[rt11_solar_light_draws] ||
+        !rt05_sunlight_producer(ex, state, viewport, packet, fs))
+        return;
+    if (++rt11_solar_light_draws != sizeof order / sizeof *order ||
+        state->fs != rt11_solar_writer_variant || !vk_rt11_solar_has_coverage(ex)) return;
+    if (rt11_solar_fence != ex->fence) {
+        rt11_solar_fence = ex->fence;
+        rt11_solar_writers = 0;
+    }
+    rt11_solar_image = VK_NULL_HANDLE;
+    if (rt11_solar_writers++ || !rt03_light.valid || rt03_light.invalid) return;
+    const uint8_t *tiles = vk_exec_bound_uniform(ex, GFX_STAGE_VS, 11, 26 * 16, 1);
+    if (!tiles) return;
+    float material;
+    memcpy(&material, tiles + 25 * 16, sizeof material);
+    if (material != 48.f) return;
+    const uint8_t *sun = vk_exec_bound_uniform(ex, GFX_STAGE_FS, 9, 6 * 16, 1);
+    // The writer's direct light must agree with the earlier lighting inputs used by the energy cap.
+    if (!sun || rt08_light.fence != ex->fence ||
+        memcmp(sun + 5 * 16, rt08_light.data.sunlight, 3 * sizeof(float))) return;
+    float direction[3];
+    memcpy(direction, sun + 4 * 16, sizeof direction);
+    float length2 = 0;
+    for (unsigned row = 0; row < 3; ++row) {
+        float world = 0;
+        for (unsigned col = 0; col < 3; ++col)
+            world += rt03_light.c4[4 * col + row] * direction[col];
+        rt11_solar_direction[row] = world;
+        length2 += world * world;
+    }
+    if (!(length2 > 1e-12f) || !isfinite(length2)) return;
+    float inverse = 1.f / sqrtf(length2);
+    for (unsigned row = 0; row < 3; ++row) rt11_solar_direction[row] *= inverse;
+    if (rt11_solar_direction[1] < -.05f) rt11_solar_image = ex->color[0].image;
+}
+
 static void rt08_lighting_draw(VkExec *ex, const VkPipeState *state, VkViewport viewport, const p_draw_idx *packet) {
-    uint64_t fs = shader_hash(state->fs);
+    uint64_t fs = rt11_sunlight_hash(state->fs);
+    if (rt11_solar_capture) {
+        if (state->ds.dt && state->ds.dw && ex->depth.image == rt11_solar_depth)
+            rt11_solar_depth = VK_NULL_HANDLE;
+        if (fs == 0xab5dc86e95207e85ull)
+            rt11_solar_depth_draw(ex, state, viewport, packet);
+        else if (rt11_solar_depth && ex->depth.image == rt11_solar_depth && ex->fence == rt11_solar_depth_fence)
+            rt11_solar_capture_draw(ex, state, viewport, packet, fs);
+    }
     if (fs != 0x7ea5ea0fe00fa2a2ull || !rt03_light.valid || rt03_light.invalid || rt08_light.invalid)
         return;
     const uint8_t *light = vk_exec_bound_uniform(ex, GFX_STAGE_FS, 9, 6 * 16, 1);
@@ -3280,8 +3422,10 @@ void vk_dump_rt10_opaque_color(VkExec *ex, const GfxShader *vs, const GfxShader 
 
 const GfxShader *vk_rt08_reflection_shader(VkExec *ex, const VkPipeState *state,
                                            const p_draw_idx *packet, VkViewport viewport) {
+    int caustics = vk_rt10_water && (vk_rt11_caustic_binding(ex).buffer ||
+                                       (vk_rt03_warm && rt11_solar_capture == 3));
     if ((!vk_rt03_warm && (rt08_light.invalid || rt08_light.sampled || rt08_light.fence != ex->fence ||
-         !vk_rt08_pixel_binding().buffer || ex->color[0].image != rt03_frame.scene)) ||
+         (!caustics && !vk_rt08_pixel_binding().buffer) || ex->color[0].image != rt03_frame.scene)) ||
         shader_hash(state->fs) != (vk_rt10_water ? 0xd9c53e5912379acdull : RT05_NATIVE_CLASS_ZERO_FS) ||
         shader_hash(state->vs) != (vk_rt10_water ? 0xd9912cbe6b3033b7ull : 0x51c37e90f6583b56ull) ||
         !packet || packet->count != 6 ||
@@ -3300,21 +3444,31 @@ const GfxShader *vk_rt08_reflection_shader(VkExec *ex, const VkPipeState *state,
                          (!vk_rt03_warm && ex->depth.image != rt03_frame.material_ready))))
         return NULL;
 
-    static const GfxShader *original, *variant;
+    static const GfxShader *original, *variants[2];
+    static unsigned attempted;
     if (original != state->fs) {
         original = state->fs;
+        variants[0] = variants[1] = NULL;
+        attempted = 0;
+    }
+    if (!(attempted & (1u << caustics))) {
+        attempted |= 1u << caustics;
         uint64_t source_words;
         const uint32_t *source = gfx_shader_spirv(original, &source_words);
         size_t words;
         int proof = vk_rt09_fragment_proof();
-        uint32_t *patched = vk_rt10_water ? vk_rt10_water_spirv(source, (size_t)source_words, &words) :
+        uint32_t *patched = vk_rt10_water ? vk_rt10_water_spirv(source, (size_t)source_words, &words, caustics) :
                             vk_rt09_diffuse ? vk_rt09_diffuse_spirv(source, (size_t)source_words, &words, proof) :
                                              vk_rt08_reflection_spirv(source, (size_t)source_words, &words);
-        variant = patched ? gfx_shader_storage_variant(original, patched, words,
-                             VK_RT08_BINDING, GFX_SSBO_RT08_PIXELS, proof) : NULL;
+        if (patched) {
+            const GfxShaderRes storage[] = {
+                {.binding = VK_RT08_BINDING, .slot = GFX_SSBO_RT08_PIXELS, .flags = proof, .cbuf_slot = -1, .count = 1},
+                {.binding = 15, .slot = GFX_SSBO_RT11_CAUSTICS, .cbuf_slot = -1, .count = 1}};
+            variants[caustics] = gfx_shader_variant_with_storage(original, patched, words, storage, caustics ? 2 : 1);
+        }
         free(patched);
     }
-    return variant;
+    return variants[caustics];
 }
 
 static int rt08_native_material(VkExec *ex) {
@@ -3384,8 +3538,8 @@ static void rt10_opaque_color_draw(VkExec *ex, const VkPipeState *state, VkViewp
     else rt08_light.opaque_classes &= ~bit;
 }
 
-int vk_rt08_reflection_bound(VkExec *ex) {
-    if (rt08_light.invalid || !vk_rt08_pixel_binding().buffer || !rt08_material_matches(ex) ||
+int vk_rt08_reflection_bound(VkExec *ex, int caustics) {
+    if (rt08_light.invalid || (!vk_rt08_pixel_binding().buffer && !caustics) || !rt08_material_matches(ex) ||
         (vk_rt09_diffuse && !vk_sun_composite_ready(ex))) return 0;
     const int slots[] = {1, 4, 9};
     const VkDescriptorImageInfo expected[] = {rt08_light.data.normals, rt08_light.data.linear_depth,
@@ -3402,7 +3556,8 @@ int vk_rt08_reflection_bound(VkExec *ex) {
     vk_texture_unlock();
     if (valid) {
         rt08_light.sampled = 1;
-        rt_log(vk_rt10_water ? "rt10: native water composite bound transport at world %lld us" :
+        rt_log(caustics ? "rt11: native water composite bound caustics at world %lld us" :
+               vk_rt10_water ? "rt10: native water composite bound transport at world %lld us" :
                vk_rt09_diffuse ? "rt09: native class-zero composite bound diffuse radiance at world %lld us" :
                                  "rt08: native class-zero composite bound the reflection result at world %lld us",
                (long long)frame_step_world_us());
@@ -3450,10 +3605,29 @@ static void rt03_lighting_end(VkExec *ex, int pass) {
             rt03_frame.depth[0] = rt03_light.device;
             rt03_frame.depth[1] = rt03_light.linear;
             memcpy(rt03_frame.c4, rt03_light.c4, sizeof rt03_frame.c4);
+            const char *water_sun = vk_rt10_water && !vk_rt03_timing ? cfg_get("TOTK_RT11_WATER_SUN") : NULL;
+            if (water_sun && !strcmp(water_sun, "1") &&
+                rt10_image_target(&ex->color[0], VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 800, 448)) {
+                if (ex->nfbl) vk_exec_barrier(ex);
+                const char *why = copy_out(ex, rt03_frame.raster, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
+                                           0, 0, 800, 448, 1, "rt11-water-sun");
+                if (why) rt_log("rt11: native sunlight capture failed: %s", why);
+            }
             if (vk_rt07_local || vk_rt08_trace) {
                 if (ex->nfbl) vk_exec_barrier(ex);
                 const VkRt08Lighting *lighting = vk_rt08_trace ? rt08_lighting_current(ex) : NULL;
                 if (vk_rt08_trace && !lighting) rt_log("rt08: native sunlight or environment binding unverified");
+                if (rt11_solar_capture && pass_draws == 3 && rt11_solar_light_draws == 3 &&
+                    !rt11_solar_pass_written && rt11_solar_fence == ex->fence &&
+                    rt11_solar_depth == ex->depth.image && rt11_solar_depth_fence == ex->fence &&
+                    rt11_solar_image == ex->color[0].image &&
+                    rt10_image_target(&ex->color[0], VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 800, 448) &&
+                    (ex->color[0].img->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
+                    VkImageView view = vk_exec_target_view(ex->color[0].img, VK_FORMAT_R8G8B8A8_UNORM,
+                        VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0);
+                    vk_rt11_solar_record(ex, lighting, view, rt03_frame.c4, rt11_solar_direction,
+                                         rt11_solar_capture - 1);
+                }
                 vk_scene_capture_sun(ex, rt03_frame.c4, rt03_frame.depth[0], rt03_frame.depth[1],
                                      ex->color[0].img, VK_NULL_HANDLE, rt03_frame.scene, lighting);
                 if (vk_rt07_local)
@@ -3739,11 +3913,672 @@ static void rt07_dump_light(Str *out, VkExec *ex, const VkPipeState *state, uint
     }
 }
 
+static struct {
+    uint64_t fence;
+    VkImage grid;
+    float light[3], color[3], domain[3], inverse_extent, view[12], eye[3];
+    unsigned lights, grids, scene_attempted;
+    int grid_cleared;
+    int companion_written, scene_published, consumer_bound;
+    VkImage fog_output, visual_fog, visual_half;
+} rt11_fog_frame;
+
+static void rt11_fog_grid_write(const VkExec *ex, VkImage image) {
+    if (image && rt11_fog_frame.fence == ex->fence && image == rt11_fog_frame.grid) {
+        rt11_fog_frame.grid = VK_NULL_HANDLE;
+        rt11_fog_frame.companion_written = rt11_fog_frame.scene_published = 0;
+    }
+}
+
+// Save the selected emitter's RGB contribution separately from the original light grid.
+// The native alpha-over blend uses the same destination and alpha with or without this
+// emitter. Subtract one UNORM step from the source delta before publishing its share.
+static uint32_t *rt11_grid_spirv(const uint32_t *source, size_t words, size_t *patched_words) {
+    enum {
+        DECORATE = 71, MEMBER_DECORATE = 72, TYPE_VECTOR = 23, TYPE_ARRAY = 29, TYPE_STRUCT = 30,
+        TYPE_POINTER = 32, VARIABLE = 59, CONSTANT = 43, LOAD = 61, STORE = 62, ACCESS_CHAIN = 65,
+        I_EQUAL = 170, SELECT = 169, F_MUL = 133, F_SUB = 131, I_MUL = 132, I_ADD = 128,
+        EXT_INST = 12, F_TO_I = 110, CONSTRUCT = 80, EXTRACT = 81,
+    };
+    enum {
+        UINT = 1, INT = 6, FLOAT = 4, VEC4 = 5, BOOL = 58, GLSL = 502,
+        ZERO_I = 484, TWO_I = 519, THREE_I = 509, ZERO = 537, ONE = 823,
+        FUNCTION = 7, STORAGE = 12, F_MAX = 40, F_CLAMP = 43, FMA = 50,
+    };
+    enum {
+        VALUE_PTR, ADDR, ARRAY, BLOCK, BLOCK_PTR, TEXEL_PTR, COMPANION, WIDTH, QUANTIZATION_MARGIN,
+        LIGHT, SELECTED, ALPHA, FRAGMENT, X, Y, COL, ROW, OFFSET, INDEX, PIXEL_PTR, TEXEL,
+        FIRST_COMPONENT,
+    };
+    enum {
+        AMOUNT, OLD_AMOUNT, PRODUCT, CHOSEN, RAW, NUMERATOR, WEIGHTED, CONTRIBUTION,
+        WITHOUT, BASE, TOTAL, DELTA, ROUNDED, EFFECTIVE, COMPONENT_IDS,
+    };
+    *patched_words = 0;
+    if (words != 8895 || source[0] != 0x07230203 || source[3] != 1824) return NULL;
+    // These five insertion sites belong to the verified native producer.
+    const size_t extra_words = 512;
+    uint32_t *out = malloc((words + extra_words) * sizeof *out);
+    if (!out) return NULL;
+    memcpy(out, source, 5 * sizeof *out);
+    const uint32_t bound = source[3];
+    out[3] += FIRST_COMPONENT + 3 * COMPONENT_IDS;
+    size_t n = 5, input = 5;
+#define ID(id) (bound + (id))
+#define RGB(channel, id) (bound + FIRST_COMPONENT + (channel) * COMPONENT_IDS + (id))
+#define COPY_TO(offset) do { \
+        size_t count = (offset) - input; \
+        if (count > words + extra_words - n) goto fail; \
+        memcpy(out + n, source + input, count * sizeof *out); \
+        n += count; \
+        input = (offset); \
+    } while (0)
+#define EMIT(op, ...) do { \
+        const uint32_t operands[] = {__VA_ARGS__}; \
+        size_t count = sizeof operands / sizeof *operands; \
+        if (count + 1 > words + extra_words - n) goto fail; \
+        out[n++] = (uint32_t)(count + 1) << 16 | (op); \
+        memcpy(out + n, operands, count * sizeof *out); \
+        n += count; \
+    } while (0)
+    COPY_TO(648);
+    EMIT(DECORATE, ID(BLOCK), 2);
+    EMIT(DECORATE, ID(ARRAY), 6, 16);
+    EMIT(MEMBER_DECORATE, ID(BLOCK), 0, 35, 0);
+    EMIT(MEMBER_DECORATE, ID(BLOCK), 1, 35, 8);
+    EMIT(MEMBER_DECORATE, ID(BLOCK), 2, 35, 16);
+    EMIT(MEMBER_DECORATE, ID(BLOCK), 3, 35, 32);
+    EMIT(DECORATE, ID(COMPANION), 34, 0);
+    EMIT(DECORATE, ID(COMPANION), 33, 14);
+
+    COPY_TO(1001);
+    EMIT(TYPE_POINTER, ID(VALUE_PTR), FUNCTION, FLOAT);
+    EMIT(TYPE_VECTOR, ID(ADDR), UINT, 2);
+    EMIT(TYPE_ARRAY, ID(ARRAY), VEC4);
+    EMIT(TYPE_STRUCT, ID(BLOCK), ID(ADDR), ID(ADDR), VEC4, ID(ARRAY));
+    EMIT(TYPE_POINTER, ID(BLOCK_PTR), STORAGE, ID(BLOCK));
+    EMIT(TYPE_POINTER, ID(TEXEL_PTR), STORAGE, VEC4);
+    EMIT(VARIABLE, ID(BLOCK_PTR), ID(COMPANION), STORAGE);
+    EMIT(CONSTANT, INT, ID(WIDTH), 200);
+    EMIT(CONSTANT, FLOAT, ID(QUANTIZATION_MARGIN), 0xbb808081u);
+
+    COPY_TO(1888);
+    for (unsigned c = 0; c < 3; ++c)
+        EMIT(VARIABLE, ID(VALUE_PTR), RGB(c, AMOUNT), FUNCTION, ZERO);
+
+    COPY_TO(4186);
+    // Local light index and the RGB factors of the first native light loop.
+    const uint32_t rgb[] = {918, 931, 942}, strength[] = {908, 921, 934};
+    EMIT(LOAD, INT, ID(LIGHT), 129);
+    EMIT(I_EQUAL, BOOL, ID(SELECTED), ID(LIGHT), ZERO_I);
+    for (unsigned c = 0; c < 3; ++c) {
+        EMIT(LOAD, FLOAT, RGB(c, OLD_AMOUNT), RGB(c, AMOUNT));
+        EMIT(F_MUL, FLOAT, RGB(c, PRODUCT), rgb[c], strength[c]);
+        EMIT(SELECT, FLOAT, RGB(c, CHOSEN), ID(SELECTED), RGB(c, PRODUCT), RGB(c, OLD_AMOUNT));
+        EMIT(STORE, RGB(c, AMOUNT), RGB(c, CHOSEN));
+    }
+
+    COPY_TO(8893);
+    const uint32_t full_rgb[] = {1789, 1805, 1821}, scale[] = {1776, 1792, 1808};
+    EMIT(EXT_INST, FLOAT, ID(ALPHA), GLSL, F_CLAMP, 1823, ZERO, ONE);
+    for (unsigned c = 0; c < 3; ++c) {
+        EMIT(LOAD, FLOAT, RGB(c, RAW), RGB(c, AMOUNT));
+        EMIT(F_MUL, FLOAT, RGB(c, NUMERATOR), RGB(c, RAW), 1757);
+        EMIT(F_MUL, FLOAT, RGB(c, WEIGHTED), RGB(c, NUMERATOR), 1787);
+        EMIT(F_MUL, FLOAT, RGB(c, CONTRIBUTION), RGB(c, WEIGHTED), scale[c]);
+        EMIT(F_SUB, FLOAT, RGB(c, WITHOUT), full_rgb[c], RGB(c, CONTRIBUTION));
+        EMIT(EXT_INST, FLOAT, RGB(c, BASE), GLSL, F_CLAMP, RGB(c, WITHOUT), ZERO, ONE);
+        EMIT(EXT_INST, FLOAT, RGB(c, TOTAL), GLSL, F_CLAMP, full_rgb[c], ZERO, ONE);
+        EMIT(F_SUB, FLOAT, RGB(c, DELTA), RGB(c, TOTAL), RGB(c, BASE));
+        EMIT(EXT_INST, FLOAT, RGB(c, ROUNDED), GLSL, FMA, ID(ALPHA), RGB(c, DELTA), ID(QUANTIZATION_MARGIN));
+        EMIT(EXT_INST, FLOAT, RGB(c, EFFECTIVE), GLSL, F_MAX, RGB(c, ROUNDED), ZERO);
+    }
+    EMIT(LOAD, VEC4, ID(FRAGMENT), 31);
+    EMIT(EXTRACT, FLOAT, ID(X), ID(FRAGMENT), 0);
+    EMIT(EXTRACT, FLOAT, ID(Y), ID(FRAGMENT), 1);
+    EMIT(F_TO_I, INT, ID(COL), ID(X));
+    EMIT(F_TO_I, INT, ID(ROW), ID(Y));
+    EMIT(I_MUL, INT, ID(OFFSET), ID(ROW), ID(WIDTH));
+    EMIT(I_ADD, INT, ID(INDEX), ID(OFFSET), ID(COL));
+    EMIT(ACCESS_CHAIN, ID(TEXEL_PTR), ID(PIXEL_PTR), ID(COMPANION), THREE_I, ID(INDEX));
+    EMIT(CONSTRUCT, VEC4, ID(TEXEL), RGB(0, EFFECTIVE), RGB(1, EFFECTIVE), RGB(2, EFFECTIVE),
+         vk_rt11_fog_audit ? ONE : ZERO);
+    EMIT(STORE, ID(PIXEL_PTR), ID(TEXEL));
+    COPY_TO(words);
+#undef EMIT
+#undef COPY_TO
+#undef RGB
+#undef ID
+    *patched_words = n;
+    return out;
+fail:
+    free(out);
+    return NULL;
+}
+
+// Select the strongest owned sample inside the native march. Trace one ray after
+// it finishes and remove that sample's RGB integral only when the ray is blocked.
+static uint32_t *rt11_fog_spirv(const uint32_t *source, size_t words, size_t *patched_words) {
+    enum {
+        CAPABILITY = 17, EXTENSION = 10, DECORATE = 71, MEMBER_DECORATE = 72, TYPE_VECTOR = 23,
+        TYPE_RUNTIME_ARRAY = 29, TYPE_STRUCT = 30, TYPE_POINTER = 32, VARIABLE = 59,
+        CONSTANT = 43, LOAD = 61, STORE = 62, ACCESS_CHAIN = 65, SELECT = 169,
+        F_MUL = 133, F_SUB = 131, I_MUL = 132, I_ADD = 128, F_DIV = 136, VECTOR_SCALE = 142,
+        EXT_INST = 12, F_TO_I = 110, CONSTRUCT = 80, EXTRACT = 81, SHUFFLE = 79,
+        F_ORDERED_GREATER = 186, F_ORDERED_LESS = 184, AND = 167, NOT = 168,
+        BITWISE_OR = 197, I_NOT_EQUAL = 171, U_LESS = 176, ATOMIC_IADD = 234,
+        PHI = 245, SELECTION_MERGE = 247, LOOP_MERGE = 246, LABEL = 248,
+        BRANCH = 249, BRANCH_CONDITIONAL = 250, CONSTANT_FALSE = 42, CONSTANT_COMPOSITE = 44,
+        CONVERT_AS = 4447, TYPE_QUERY = 4472, QUERY_INIT = 4473, QUERY_PROCEED = 4477,
+        QUERY_INTERSECTION = 4479, TYPE_AS = 5341,
+    };
+    enum {
+        UINT = 1, INT = 6, FLOAT = 4, VEC4 = 5, BOOL = 197, GLSL = 284,
+        ZERO_I = 237, ONE_I = 232, TWO_I = 243, THREE_I = 252,
+        ZERO = 272, ONE = 294, INPUT = 1, FUNCTION = 7, STORAGE = 12,
+        FLOOR = 8, F_MIN = 37, F_MAX = 40, F_CLAMP = 43, S_CLAMP = 45, MIX = 46, LENGTH = 66,
+    };
+    enum {
+        VEC3, UINT2, GRID_ARRAY, BUFFER_BLOCK, BLOCK_PTR, ADDRESS_PTR, TEXEL_PTR, PARTICIPATING_BUF,
+        COUNTER_PTR, HELPER_PTR, HELPER, FLOAT_PTR, SAMPLE_PTR, SCATTER_PTR, FALSE_B,
+        SCENE_T, QUERY_T, QUERY_PTR, QUERY, BEST_WEIGHT, BEST_POS, BEST_SCATTER,
+        WIDTH, MAX_TEXEL, WIDTH_F, HALF, THRESHOLD, START_BIAS, END_MARGIN, MIN_RANGE, RANGE,
+        FLAGS, MASK, COMMITTED, ZERO_U,
+        GRID_JOIN, SAMPLE_GRID, NATIVE_GREEN, NATIVE_WEIGHT, STRONG_NATIVE, SAMPLE_ELIGIBLE,
+        U, V, CLAMP_U, CLAMP_V, SCALED_U, SCALED_V, X, Y, FLOOR_X, FLOOR_Y,
+        WEIGHT_X, WEIGHT_Y, IX, IY, NX, NY, COL0, COL1, ROW0, ROW1,
+        ROW_OFFSET0, ROW_OFFSET1, WEIGHT_X4, WEIGHT_Y4, MIX0, MIX1, OWNED_RGB,
+        CANDIDATE, METRIC, PREVIOUS, STRONG, STRONGER, BETTER, STORE_CANDIDATE, SAMPLE_JOIN,
+        CANDIDATE_X, CANDIDATE_Y, CANDIDATE_Z, POS, PEAK, LIT, IS_HELPER, PRIMARY, SHOULD_TRACE,
+        FINAL_JOIN, CHECK_SAMPLE, ADDRESS_SLOT, ADDRESS, LOW_WORD, HIGH_WORD, ALL_BITS, LOADED,
+        LIGHT_SLOT, LIGHT4, LIGHT, ORIGIN, TOWARD, DISTANCE, FAR_ENOUGH, NEAR_ENOUGH, RANGE_OK, VALID,
+        TRACE, INNER_JOIN, RAY_COUNTER, RAY_OLD_COUNT, TLAS, INV_RANGE, DIRECTION, STOP,
+        TRACE_LOOP, TRACE_STEP, TRACE_FINISH, TRACE_CONTINUE, MORE, HIT_TYPE, HIT, BLOCKED,
+        SUBTRACT, SUBTRACT_JOIN, HIT_COUNTER, HIT_OLD_COUNT, REMOVED_RGB,
+        FIRST_CORNER, FIRST_COLOR = FIRST_CORNER + 4 * 3, IDS = FIRST_COLOR + 3 * 5,
+        ZERO_VEC4 = IDS, LOSS_TRACK, GRID_PIXELS, PROOF_CAPACITY, PROOF_STRIDE, NO_HIT, UINT_PTR, HIT_TRACK,
+        LOSS, PROOF_RECORD, PROOF_VALID, WRITE_PROOF, PROOF_JOIN,
+        PIXEL_COORD, PIXEL_X, PIXEL_Y, PROOF_OFFSET, PROOF_INDEX, PROOF_LOCATION_INDEX, PROOF_SOURCE_INDEX,
+        NORMALIZATION, SCATTER_FACTOR, COMMON_FACTOR, PROOF_PTR, PROOF_VALUE, ACTUAL_LOSS,
+        PROOF_LOCATION_PTR, PROOF_LOCATION, PROOF_SOURCE_PTR, PROOF_SOURCE,
+        PROOF_RGB, PROOF_IDS = PROOF_RGB + 12,
+        AUDIT_BASE = PROOF_IDS, AUDIT_CAPACITY, AUDIT_VALID, WRITE_AUDIT, AUDIT_JOIN,
+        AUDIT_INDEX, AUDIT_PTR, AUDIT_RAY, AUDIT_IDS,
+    };
+    enum { CORNER_INDEX, CORNER_POINTER, CORNER_RGB };
+    enum { REMOVED_COMPONENT, TOTAL_COMPONENT, DELTA, NONNEGATIVE_COMPONENT, REMAINING_COMPONENT };
+    enum { LOSS_COMPONENT, LIGHT_RESPONSE, COLOR_LOSS, CLAMPED_LOSS };
+    *patched_words = 0;
+    if (words != 5200 || source[0] != 0x07230203 || source[3] != 931) return NULL;
+    const size_t extra_words = vk_rt11_fog_audit ? 1512 : vk_rt11_fog_visual ? 1376 : 1024;
+    uint32_t *out = malloc((words + extra_words) * sizeof *out);
+    if (!out) return NULL;
+    memcpy(out, source, 5 * sizeof *out);
+    const uint32_t bound = source[3];
+    out[3] += vk_rt11_fog_audit ? AUDIT_IDS : vk_rt11_fog_visual ? PROOF_IDS : IDS;
+    size_t n = 5, input = 5;
+#define ID(id) (bound + (id))
+#define CORNER(point, id) ID(FIRST_CORNER + (point) * 3 + (id))
+#define RGB(channel, id) ID(FIRST_COLOR + (channel) * 5 + (id))
+#define PROOF_COLOR(channel, id) ID(PROOF_RGB + (channel) * 4 + (id))
+#define COPY_TO(offset) do { \
+        size_t count = (offset) - input; \
+        if (count > words + extra_words - n) goto fail; \
+        memcpy(out + n, source + input, count * sizeof *out); \
+        n += count; \
+        input = (offset); \
+    } while (0)
+#define EMIT(op, ...) do { \
+        const uint32_t operands[] = {__VA_ARGS__}; \
+        size_t count = sizeof operands / sizeof *operands; \
+        if (count + 1 > words + extra_words - n) goto fail; \
+        out[n++] = (uint32_t)(count + 1) << 16 | (op); \
+        memcpy(out + n, operands, count * sizeof *out); \
+        n += count; \
+    } while (0)
+    COPY_TO(25);
+    EMIT(CAPABILITY, 4472);
+    EMIT(EXTENSION, 0x5f565053u, 0x5f52484bu, 0x5f796172u, 0x72657571u, 0x00000079u);
+    COPY_TO(44);
+    const size_t entry = n;
+    COPY_TO(56);
+    out[entry] += 1u << 16;
+    out[n++] = ID(HELPER);
+    COPY_TO(816);
+    EMIT(DECORATE, ID(BUFFER_BLOCK), 2);
+    EMIT(DECORATE, ID(GRID_ARRAY), 6, 16);
+    EMIT(MEMBER_DECORATE, ID(BUFFER_BLOCK), 0, 35, 0);
+    EMIT(MEMBER_DECORATE, ID(BUFFER_BLOCK), 1, 35, 8);
+    EMIT(MEMBER_DECORATE, ID(BUFFER_BLOCK), 2, 35, 16);
+    EMIT(MEMBER_DECORATE, ID(BUFFER_BLOCK), 3, 35, 32);
+    EMIT(DECORATE, ID(PARTICIPATING_BUF), 34, 0);
+    EMIT(DECORATE, ID(PARTICIPATING_BUF), 33, 14);
+    EMIT(DECORATE, ID(HELPER), 11, 23);
+
+    COPY_TO(1148);
+    EMIT(TYPE_VECTOR, ID(VEC3), FLOAT, 3);
+    EMIT(TYPE_VECTOR, ID(UINT2), UINT, 2);
+    EMIT(TYPE_RUNTIME_ARRAY, ID(GRID_ARRAY), VEC4);
+    EMIT(TYPE_STRUCT, ID(BUFFER_BLOCK), ID(UINT2), ID(UINT2), VEC4, ID(GRID_ARRAY));
+    EMIT(TYPE_POINTER, ID(BLOCK_PTR), STORAGE, ID(BUFFER_BLOCK));
+    EMIT(TYPE_POINTER, ID(ADDRESS_PTR), STORAGE, ID(UINT2));
+    EMIT(TYPE_POINTER, ID(TEXEL_PTR), STORAGE, VEC4);
+    EMIT(TYPE_POINTER, ID(COUNTER_PTR), STORAGE, UINT);
+    EMIT(VARIABLE, ID(BLOCK_PTR), ID(PARTICIPATING_BUF), STORAGE);
+    EMIT(TYPE_POINTER, ID(HELPER_PTR), INPUT, BOOL);
+    EMIT(VARIABLE, ID(HELPER_PTR), ID(HELPER), INPUT);
+    EMIT(TYPE_POINTER, ID(FLOAT_PTR), FUNCTION, FLOAT);
+    EMIT(TYPE_POINTER, ID(SAMPLE_PTR), FUNCTION, ID(VEC3));
+    EMIT(TYPE_POINTER, ID(SCATTER_PTR), FUNCTION, VEC4);
+    EMIT(CONSTANT_FALSE, BOOL, ID(FALSE_B));
+    EMIT(TYPE_AS, ID(SCENE_T));
+    EMIT(TYPE_QUERY, ID(QUERY_T));
+    EMIT(TYPE_POINTER, ID(QUERY_PTR), FUNCTION, ID(QUERY_T));
+    EMIT(CONSTANT, INT, ID(WIDTH), 200);
+    EMIT(CONSTANT, INT, ID(MAX_TEXEL), 199);
+    EMIT(CONSTANT, FLOAT, ID(WIDTH_F), 0x43480000);
+    EMIT(CONSTANT, FLOAT, ID(HALF), 0x3f000000);
+    EMIT(CONSTANT, FLOAT, ID(THRESHOLD), 0x3727c5ac);
+    EMIT(CONSTANT, FLOAT, ID(START_BIAS), 0x3ccccccd);
+    EMIT(CONSTANT, FLOAT, ID(END_MARGIN), 0x3e19999a);
+    EMIT(CONSTANT, FLOAT, ID(MIN_RANGE), 0x3e800000);
+    EMIT(CONSTANT, FLOAT, ID(RANGE), 0x42800000);
+    EMIT(CONSTANT, UINT, ID(FLAGS), 132);
+    EMIT(CONSTANT, UINT, ID(MASK), 255);
+    EMIT(CONSTANT, UINT, ID(COMMITTED), 1);
+    EMIT(CONSTANT, UINT, ID(ZERO_U), 0);
+    if (vk_rt11_fog_visual) {
+        EMIT(CONSTANT_COMPOSITE, VEC4, ID(ZERO_VEC4), ZERO, ZERO, ZERO, ZERO);
+        EMIT(TYPE_POINTER, ID(UINT_PTR), FUNCTION, UINT);
+        EMIT(CONSTANT, UINT, ID(GRID_PIXELS), 40000);
+        EMIT(CONSTANT, UINT, ID(PROOF_CAPACITY), 400 * 224);
+        EMIT(CONSTANT, UINT, ID(PROOF_STRIDE), 3);
+        EMIT(CONSTANT, UINT, ID(NO_HIT), UINT32_MAX);
+        if (vk_rt11_fog_audit) {
+            EMIT(CONSTANT, UINT, ID(AUDIT_BASE), 40000 + 3 * 400 * 224);
+            EMIT(CONSTANT, UINT, ID(AUDIT_CAPACITY), 2 * 400 * 224);
+        }
+    }
+    COPY_TO(1155);
+    EMIT(VARIABLE, ID(QUERY_PTR), ID(QUERY), FUNCTION);
+    EMIT(VARIABLE, ID(FLOAT_PTR), ID(BEST_WEIGHT), FUNCTION, ZERO);
+    EMIT(VARIABLE, ID(SAMPLE_PTR), ID(BEST_POS), FUNCTION);
+    EMIT(VARIABLE, ID(SCATTER_PTR), ID(BEST_SCATTER), FUNCTION);
+    if (vk_rt11_fog_visual) {
+        EMIT(VARIABLE, ID(SCATTER_PTR), ID(LOSS_TRACK), FUNCTION, ID(ZERO_VEC4));
+        EMIT(VARIABLE, ID(UINT_PTR), ID(HIT_TRACK), FUNCTION, ID(NO_HIT));
+    }
+    COPY_TO(1487);
+    // An unverified draw binds the small zero buffer. It may read the address but skips grid loads.
+    EMIT(ACCESS_CHAIN, ID(ADDRESS_PTR), ID(ADDRESS_SLOT), ID(PARTICIPATING_BUF), ZERO_I);
+    EMIT(LOAD, ID(UINT2), ID(ADDRESS), ID(ADDRESS_SLOT));
+    EMIT(EXTRACT, UINT, ID(LOW_WORD), ID(ADDRESS), 0);
+    EMIT(EXTRACT, UINT, ID(HIGH_WORD), ID(ADDRESS), 1);
+    EMIT(BITWISE_OR, UINT, ID(ALL_BITS), ID(LOW_WORD), ID(HIGH_WORD));
+    EMIT(I_NOT_EQUAL, BOOL, ID(LOADED), ID(ALL_BITS), ID(ZERO_U));
+
+    COPY_TO(3875);
+    // %664 is the sanitized native fog-grid coordinate and %693 its native density weight.
+    // A zero native grid channel or density cannot contribute the selected emitter's green scattering.
+    EMIT(EXTRACT, FLOAT, ID(NATIVE_GREEN), 665, 1);
+    EMIT(F_MUL, FLOAT, ID(NATIVE_WEIGHT), ID(NATIVE_GREEN), 693);
+    EMIT(F_ORDERED_GREATER, BOOL, ID(STRONG_NATIVE), ID(NATIVE_WEIGHT), ZERO);
+    EMIT(AND, BOOL, ID(SAMPLE_ELIGIBLE), ID(LOADED), ID(STRONG_NATIVE));
+    EMIT(SELECTION_MERGE, ID(GRID_JOIN), 0);
+    EMIT(BRANCH_CONDITIONAL, ID(SAMPLE_ELIGIBLE), ID(SAMPLE_GRID), ID(GRID_JOIN));
+    EMIT(LABEL, ID(SAMPLE_GRID));
+    EMIT(EXTRACT, FLOAT, ID(U), 664, 0);
+    EMIT(EXTRACT, FLOAT, ID(V), 664, 1);
+    EMIT(EXT_INST, FLOAT, ID(CLAMP_U), GLSL, F_CLAMP, ID(U), ZERO, ONE);
+    EMIT(EXT_INST, FLOAT, ID(CLAMP_V), GLSL, F_CLAMP, ID(V), ZERO, ONE);
+    EMIT(F_MUL, FLOAT, ID(SCALED_U), ID(CLAMP_U), ID(WIDTH_F));
+    EMIT(F_MUL, FLOAT, ID(SCALED_V), ID(CLAMP_V), ID(WIDTH_F));
+    EMIT(F_SUB, FLOAT, ID(X), ID(SCALED_U), ID(HALF));
+    EMIT(F_SUB, FLOAT, ID(Y), ID(SCALED_V), ID(HALF));
+    EMIT(EXT_INST, FLOAT, ID(FLOOR_X), GLSL, FLOOR, ID(X));
+    EMIT(EXT_INST, FLOAT, ID(FLOOR_Y), GLSL, FLOOR, ID(Y));
+    EMIT(F_SUB, FLOAT, ID(WEIGHT_X), ID(X), ID(FLOOR_X));
+    EMIT(F_SUB, FLOAT, ID(WEIGHT_Y), ID(Y), ID(FLOOR_Y));
+    EMIT(F_TO_I, INT, ID(IX), ID(FLOOR_X));
+    EMIT(F_TO_I, INT, ID(IY), ID(FLOOR_Y));
+    EMIT(I_ADD, INT, ID(NX), ID(IX), ONE_I);
+    EMIT(I_ADD, INT, ID(NY), ID(IY), ONE_I);
+    EMIT(EXT_INST, INT, ID(COL0), GLSL, S_CLAMP, ID(IX), ZERO_I, ID(MAX_TEXEL));
+    EMIT(EXT_INST, INT, ID(COL1), GLSL, S_CLAMP, ID(NX), ZERO_I, ID(MAX_TEXEL));
+    EMIT(EXT_INST, INT, ID(ROW0), GLSL, S_CLAMP, ID(IY), ZERO_I, ID(MAX_TEXEL));
+    EMIT(EXT_INST, INT, ID(ROW1), GLSL, S_CLAMP, ID(NY), ZERO_I, ID(MAX_TEXEL));
+    EMIT(I_MUL, INT, ID(ROW_OFFSET0), ID(ROW0), ID(WIDTH));
+    EMIT(I_MUL, INT, ID(ROW_OFFSET1), ID(ROW1), ID(WIDTH));
+    for (unsigned c = 0; c < 4; ++c) {
+        EMIT(I_ADD, INT, CORNER(c, CORNER_INDEX), ID((c & 2) ? ROW_OFFSET1 : ROW_OFFSET0), ID((c & 1) ? COL1 : COL0));
+        EMIT(ACCESS_CHAIN, ID(TEXEL_PTR), CORNER(c, CORNER_POINTER), ID(PARTICIPATING_BUF), THREE_I, CORNER(c, CORNER_INDEX));
+        EMIT(LOAD, VEC4, CORNER(c, CORNER_RGB), CORNER(c, CORNER_POINTER));
+    }
+    EMIT(CONSTRUCT, VEC4, ID(WEIGHT_X4), ID(WEIGHT_X), ID(WEIGHT_X), ID(WEIGHT_X), ID(WEIGHT_X));
+    EMIT(CONSTRUCT, VEC4, ID(WEIGHT_Y4), ID(WEIGHT_Y), ID(WEIGHT_Y), ID(WEIGHT_Y), ID(WEIGHT_Y));
+    EMIT(EXT_INST, VEC4, ID(MIX0), GLSL, MIX, CORNER(0, CORNER_RGB), CORNER(1, CORNER_RGB), ID(WEIGHT_X4));
+    EMIT(EXT_INST, VEC4, ID(MIX1), GLSL, MIX, CORNER(2, CORNER_RGB), CORNER(3, CORNER_RGB), ID(WEIGHT_X4));
+    EMIT(EXT_INST, VEC4, ID(OWNED_RGB), GLSL, MIX, ID(MIX0), ID(MIX1), ID(WEIGHT_Y4));
+    EMIT(VECTOR_SCALE, VEC4, ID(CANDIDATE), ID(OWNED_RGB), 693);
+    EMIT(EXTRACT, FLOAT, ID(METRIC), ID(CANDIDATE), 1);
+    EMIT(LOAD, FLOAT, ID(PREVIOUS), ID(BEST_WEIGHT));
+    EMIT(F_ORDERED_GREATER, BOOL, ID(STRONG), ID(METRIC), ID(THRESHOLD));
+    EMIT(F_ORDERED_GREATER, BOOL, ID(STRONGER), ID(METRIC), ID(PREVIOUS));
+    EMIT(AND, BOOL, ID(BETTER), ID(STRONG), ID(STRONGER));
+    EMIT(SELECTION_MERGE, ID(SAMPLE_JOIN), 0);
+    EMIT(BRANCH_CONDITIONAL, ID(BETTER), ID(STORE_CANDIDATE), ID(SAMPLE_JOIN));
+    EMIT(LABEL, ID(STORE_CANDIDATE));
+    EMIT(F_SUB, FLOAT, ID(CANDIDATE_X), 514, 313);
+    EMIT(F_SUB, FLOAT, ID(CANDIDATE_Y), 590, 318);
+    EMIT(F_SUB, FLOAT, ID(CANDIDATE_Z), 521, 261);
+    EMIT(CONSTRUCT, ID(VEC3), ID(POS), ID(CANDIDATE_X), ID(CANDIDATE_Y), ID(CANDIDATE_Z));
+    EMIT(STORE, ID(BEST_WEIGHT), ID(METRIC));
+    EMIT(STORE, ID(BEST_SCATTER), ID(CANDIDATE));
+    EMIT(STORE, ID(BEST_POS), ID(POS));
+    EMIT(BRANCH, ID(SAMPLE_JOIN));
+    EMIT(LABEL, ID(SAMPLE_JOIN));
+    EMIT(BRANCH, ID(GRID_JOIN));
+    EMIT(LABEL, ID(GRID_JOIN));
+
+    COPY_TO(4408);
+    // Subtract from the three accumulated RGB values before native scattering normalization.
+    EMIT(LOAD, FLOAT, ID(PEAK), ID(BEST_WEIGHT));
+    EMIT(F_ORDERED_GREATER, BOOL, ID(LIT), ID(PEAK), ID(THRESHOLD));
+    EMIT(LOAD, BOOL, ID(IS_HELPER), ID(HELPER));
+    EMIT(NOT, BOOL, ID(PRIMARY), ID(IS_HELPER));
+    EMIT(AND, BOOL, ID(SHOULD_TRACE), ID(LIT), ID(PRIMARY));
+    EMIT(SELECTION_MERGE, ID(FINAL_JOIN), 0);
+    EMIT(BRANCH_CONDITIONAL, ID(SHOULD_TRACE), ID(CHECK_SAMPLE), ID(FINAL_JOIN));
+    EMIT(LABEL, ID(CHECK_SAMPLE));
+    EMIT(ACCESS_CHAIN, ID(TEXEL_PTR), ID(LIGHT_SLOT), ID(PARTICIPATING_BUF), TWO_I);
+    EMIT(LOAD, VEC4, ID(LIGHT4), ID(LIGHT_SLOT));
+    EMIT(SHUFFLE, ID(VEC3), ID(LIGHT), ID(LIGHT4), ID(LIGHT4), 0, 1, 2);
+    EMIT(LOAD, ID(VEC3), ID(ORIGIN), ID(BEST_POS));
+    EMIT(F_SUB, ID(VEC3), ID(TOWARD), ID(LIGHT), ID(ORIGIN));
+    EMIT(EXT_INST, FLOAT, ID(DISTANCE), GLSL, LENGTH, ID(TOWARD));
+    EMIT(F_ORDERED_GREATER, BOOL, ID(FAR_ENOUGH), ID(DISTANCE), ID(MIN_RANGE));
+    EMIT(F_ORDERED_LESS, BOOL, ID(NEAR_ENOUGH), ID(DISTANCE), ID(RANGE));
+    EMIT(AND, BOOL, ID(RANGE_OK), ID(FAR_ENOUGH), ID(NEAR_ENOUGH));
+    EMIT(AND, BOOL, ID(VALID), ID(LOADED), ID(RANGE_OK));
+    EMIT(SELECTION_MERGE, ID(INNER_JOIN), 0);
+    EMIT(BRANCH_CONDITIONAL, ID(VALID), ID(TRACE), ID(INNER_JOIN));
+    EMIT(LABEL, ID(TRACE));
+    EMIT(ACCESS_CHAIN, ID(COUNTER_PTR), ID(RAY_COUNTER), ID(PARTICIPATING_BUF), ONE_I, ZERO_I);
+    EMIT(ATOMIC_IADD, UINT, ID(RAY_OLD_COUNT), ID(RAY_COUNTER), ID(COMMITTED), ID(ZERO_U), ID(COMMITTED));
+    EMIT(CONVERT_AS, ID(SCENE_T), ID(TLAS), ID(ADDRESS));
+    EMIT(F_DIV, FLOAT, ID(INV_RANGE), ONE, ID(DISTANCE));
+    EMIT(VECTOR_SCALE, ID(VEC3), ID(DIRECTION), ID(TOWARD), ID(INV_RANGE));
+    EMIT(F_SUB, FLOAT, ID(STOP), ID(DISTANCE), ID(END_MARGIN));
+    if (vk_rt11_fog_audit) {
+        EMIT(U_LESS, BOOL, ID(AUDIT_VALID), ID(RAY_OLD_COUNT), ID(AUDIT_CAPACITY));
+        EMIT(SELECTION_MERGE, ID(AUDIT_JOIN), 0);
+        EMIT(BRANCH_CONDITIONAL, ID(AUDIT_VALID), ID(WRITE_AUDIT), ID(AUDIT_JOIN));
+        EMIT(LABEL, ID(WRITE_AUDIT));
+        EMIT(I_ADD, UINT, ID(AUDIT_INDEX), ID(RAY_OLD_COUNT), ID(AUDIT_BASE));
+        EMIT(ACCESS_CHAIN, ID(TEXEL_PTR), ID(AUDIT_PTR), ID(PARTICIPATING_BUF), THREE_I, ID(AUDIT_INDEX));
+        EMIT(CONSTRUCT, VEC4, ID(AUDIT_RAY), ID(ORIGIN), ID(STOP));
+        EMIT(STORE, ID(AUDIT_PTR), ID(AUDIT_RAY));
+        EMIT(BRANCH, ID(AUDIT_JOIN));
+        EMIT(LABEL, ID(AUDIT_JOIN));
+    }
+    EMIT(QUERY_INIT, ID(QUERY), ID(TLAS), ID(FLAGS), ID(MASK), ID(ORIGIN), ID(START_BIAS), ID(DIRECTION), ID(STOP));
+    EMIT(BRANCH, ID(TRACE_LOOP));
+    EMIT(LABEL, ID(TRACE_LOOP));
+    EMIT(LOOP_MERGE, ID(TRACE_FINISH), ID(TRACE_CONTINUE), 0);
+    EMIT(BRANCH, ID(TRACE_STEP));
+    EMIT(LABEL, ID(TRACE_STEP));
+    EMIT(QUERY_PROCEED, BOOL, ID(MORE), ID(QUERY));
+    EMIT(BRANCH_CONDITIONAL, ID(MORE), ID(TRACE_CONTINUE), ID(TRACE_FINISH));
+    EMIT(LABEL, ID(TRACE_CONTINUE));
+    EMIT(BRANCH, ID(TRACE_LOOP));
+    EMIT(LABEL, ID(TRACE_FINISH));
+    EMIT(QUERY_INTERSECTION, UINT, ID(HIT_TYPE), ID(QUERY), ID(COMMITTED));
+    EMIT(I_NOT_EQUAL, BOOL, ID(HIT), ID(HIT_TYPE), ID(ZERO_U));
+    EMIT(BRANCH, ID(INNER_JOIN));
+    EMIT(LABEL, ID(INNER_JOIN));
+    EMIT(PHI, BOOL, ID(BLOCKED), ID(FALSE_B), ID(CHECK_SAMPLE), ID(HIT), ID(TRACE_FINISH));
+    EMIT(SELECTION_MERGE, ID(SUBTRACT_JOIN), 0);
+    EMIT(BRANCH_CONDITIONAL, ID(BLOCKED), ID(SUBTRACT), ID(SUBTRACT_JOIN));
+    EMIT(LABEL, ID(SUBTRACT));
+    EMIT(ACCESS_CHAIN, ID(COUNTER_PTR), ID(HIT_COUNTER), ID(PARTICIPATING_BUF), ONE_I, ONE_I);
+    EMIT(ATOMIC_IADD, UINT, ID(HIT_OLD_COUNT), ID(HIT_COUNTER), ID(COMMITTED), ID(ZERO_U), ID(COMMITTED));
+    EMIT(LOAD, VEC4, ID(REMOVED_RGB), ID(BEST_SCATTER));
+    const uint32_t accumulator[] = {109, 111, 113};
+    for (unsigned c = 0; c < 3; ++c) {
+        EMIT(EXTRACT, FLOAT, RGB(c, REMOVED_COMPONENT), ID(REMOVED_RGB), c);
+        EMIT(LOAD, FLOAT, RGB(c, TOTAL_COMPONENT), accumulator[c]);
+        EMIT(F_SUB, FLOAT, RGB(c, DELTA), RGB(c, TOTAL_COMPONENT), RGB(c, REMOVED_COMPONENT));
+        EMIT(EXT_INST, FLOAT, RGB(c, NONNEGATIVE_COMPONENT), GLSL, F_MAX, RGB(c, DELTA), ZERO);
+        EMIT(EXT_INST, FLOAT, RGB(c, REMAINING_COMPONENT), GLSL, F_MIN,
+             RGB(c, NONNEGATIVE_COMPONENT), RGB(c, TOTAL_COMPONENT));
+        EMIT(STORE, accumulator[c], RGB(c, REMAINING_COMPONENT));
+        if (vk_rt11_fog_visual)
+            EMIT(F_SUB, FLOAT, PROOF_COLOR(c, CLAMPED_LOSS), RGB(c, TOTAL_COMPONENT), RGB(c, REMAINING_COMPONENT));
+    }
+    if (vk_rt11_fog_visual) {
+        EMIT(CONSTRUCT, VEC4, ID(ACTUAL_LOSS), PROOF_COLOR(0, CLAMPED_LOSS), PROOF_COLOR(1, CLAMPED_LOSS),
+             PROOF_COLOR(2, CLAMPED_LOSS), ZERO);
+        EMIT(STORE, ID(LOSS_TRACK), ID(ACTUAL_LOSS));
+        EMIT(STORE, ID(HIT_TRACK), ID(HIT_OLD_COUNT));
+    }
+    EMIT(BRANCH, ID(SUBTRACT_JOIN));
+    EMIT(LABEL, ID(SUBTRACT_JOIN));
+    EMIT(BRANCH, ID(FINAL_JOIN));
+    EMIT(LABEL, ID(FINAL_JOIN));
+    if (vk_rt11_fog_visual) {
+        COPY_TO(words - 2);
+        EMIT(LOAD, VEC4, ID(LOSS), ID(LOSS_TRACK));
+        EMIT(LOAD, UINT, ID(PROOF_RECORD), ID(HIT_TRACK));
+        EMIT(U_LESS, BOOL, ID(PROOF_VALID), ID(PROOF_RECORD), ID(PROOF_CAPACITY));
+        EMIT(SELECTION_MERGE, ID(PROOF_JOIN), 0);
+        EMIT(BRANCH_CONDITIONAL, ID(PROOF_VALID), ID(WRITE_PROOF), ID(PROOF_JOIN));
+        EMIT(LABEL, ID(WRITE_PROOF));
+        EMIT(LOAD, VEC4, ID(PIXEL_COORD), 41);
+        EMIT(EXTRACT, FLOAT, ID(PIXEL_X), ID(PIXEL_COORD), 0);
+        EMIT(EXTRACT, FLOAT, ID(PIXEL_Y), ID(PIXEL_COORD), 1);
+        EMIT(I_MUL, UINT, ID(PROOF_OFFSET), ID(PROOF_RECORD), ID(PROOF_STRIDE));
+        EMIT(I_ADD, UINT, ID(PROOF_INDEX), ID(PROOF_OFFSET), ID(GRID_PIXELS));
+        EMIT(I_ADD, UINT, ID(PROOF_LOCATION_INDEX), ID(PROOF_INDEX), ID(COMMITTED));
+        // Native output is linear in the accumulated scattering for a fixed density and guide.
+        // Save the output-space RGB decrease and the unchanged source alpha from this invocation.
+        EMIT(F_MUL, FLOAT, ID(NORMALIZATION), 795, 788);
+        EMIT(F_MUL, FLOAT, ID(SCATTER_FACTOR), ID(NORMALIZATION), 266);
+        EMIT(EXT_INST, FLOAT, ID(COMMON_FACTOR), GLSL, 50, ID(SCATTER_FACTOR), 808, ID(SCATTER_FACTOR));
+        const uint32_t light_response[] = {850, 885, 920};
+        for (unsigned c = 0; c < 3; ++c) {
+            EMIT(EXTRACT, FLOAT, PROOF_COLOR(c, LOSS_COMPONENT), ID(LOSS), c);
+            EMIT(F_MUL, FLOAT, PROOF_COLOR(c, LIGHT_RESPONSE), ID(COMMON_FACTOR), light_response[c]);
+            EMIT(F_MUL, FLOAT, PROOF_COLOR(c, COLOR_LOSS), PROOF_COLOR(c, LOSS_COMPONENT),
+                 PROOF_COLOR(c, LIGHT_RESPONSE));
+        }
+        EMIT(CONSTRUCT, VEC4, ID(PROOF_VALUE), PROOF_COLOR(0, COLOR_LOSS), PROOF_COLOR(1, COLOR_LOSS),
+             PROOF_COLOR(2, COLOR_LOSS), 930);
+        EMIT(ACCESS_CHAIN, ID(TEXEL_PTR), ID(PROOF_PTR), ID(PARTICIPATING_BUF), THREE_I, ID(PROOF_INDEX));
+        EMIT(STORE, ID(PROOF_PTR), ID(PROOF_VALUE));
+        EMIT(CONSTRUCT, VEC4, ID(PROOF_LOCATION), ID(PIXEL_X), ID(PIXEL_Y), ZERO, ONE);
+        EMIT(ACCESS_CHAIN, ID(TEXEL_PTR), ID(PROOF_LOCATION_PTR),
+             ID(PARTICIPATING_BUF), THREE_I, ID(PROOF_LOCATION_INDEX));
+        EMIT(STORE, ID(PROOF_LOCATION_PTR), ID(PROOF_LOCATION));
+        EMIT(I_ADD, UINT, ID(PROOF_SOURCE_INDEX), ID(PROOF_LOCATION_INDEX), ID(COMMITTED));
+        EMIT(CONSTRUCT, VEC4, ID(PROOF_SOURCE), 851, 886, 921, 930);
+        EMIT(ACCESS_CHAIN, ID(TEXEL_PTR), ID(PROOF_SOURCE_PTR),
+             ID(PARTICIPATING_BUF), THREE_I, ID(PROOF_SOURCE_INDEX));
+        EMIT(STORE, ID(PROOF_SOURCE_PTR), ID(PROOF_SOURCE));
+        EMIT(BRANCH, ID(PROOF_JOIN));
+        EMIT(LABEL, ID(PROOF_JOIN));
+    }
+    COPY_TO(words);
+#undef EMIT
+#undef COPY_TO
+#undef PROOF_COLOR
+#undef RGB
+#undef CORNER
+#undef ID
+    *patched_words = n;
+    return out;
+fail:
+    free(out);
+    return NULL;
+}
+
+static const GfxShader *rt11_fog_variants[2];
+static const GfxShader *rt11_fog_variant(unsigned part, const GfxShader *original) {
+    static int attempted[2];
+    if (attempted[part]) return rt11_fog_variants[part];
+    attempted[part] = 1;
+    uint64_t native_words;
+    size_t patched_words;
+    const uint32_t *native = gfx_shader_spirv(original, &native_words);
+    uint32_t *code = part ? rt11_fog_spirv(native, (size_t)native_words, &patched_words) :
+                            rt11_grid_spirv(native, (size_t)native_words, &patched_words);
+    if (code)
+        rt11_fog_variants[part] = gfx_shader_storage_variant(original, code, patched_words, 14,
+                                                               GFX_SSBO_RT11_FOG, 1);
+    free(code);
+    if (!rt11_fog_variants[part])
+        rt_log("rt11: native %s shader variant unavailable", part ? "fog" : "grid");
+    return rt11_fog_variants[part];
+}
+
+// Follow the first local emitter from its 3D light volume to the XZ light grid and
+// the native fog draw. The light grid by itself contains no emitter height.
+static void rt11_fog_inputs(VkExec *ex, const VkPipeState *state) {
+    if (rt11_fog_frame.fence != ex->fence) {
+        memset(&rt11_fog_frame, 0, sizeof rt11_fog_frame);
+        rt11_fog_frame.fence = ex->fence;
+    }
+    uint64_t fs = state->fs == rt11_fog_variants[0] && state->fs ? 0xdb085a07307146a2ull :
+                  shader_hash(state->fs);
+    if (state->raster_discard) return;
+    if (fs == 0x23cfc1de4ab53d5dull && shader_hash(state->vs) == 0xa2017299d1a04b7dull) {
+        if (rt11_fog_frame.lights++) return;
+        const uint8_t *uniform = vk_exec_bound_uniform(ex, GFX_STAGE_FS, 4, 5 * 16, 0);
+        const uint8_t *camera = vk_exec_bound_uniform(ex, GFX_STAGE_FS, 3, 10 * 16, 1);
+        if (!uniform || !camera) return;
+        memcpy(rt11_fog_frame.color, uniform + 3 * 16, sizeof rt11_fog_frame.color);
+        memcpy(rt11_fog_frame.light, uniform + 4 * 16, sizeof rt11_fog_frame.light);
+        memcpy(rt11_fog_frame.view, camera + 4 * 16, sizeof rt11_fog_frame.view);
+        for (unsigned row = 0; row < 3; ++row)
+            memcpy(&rt11_fog_frame.eye[row], camera + (7 + row) * 16 + 12, sizeof rt11_fog_frame.eye[row]);
+        return;
+    }
+    if (fs == 0xdb085a07307146a2ull && shader_hash(state->vs) == 0x1044ec33b5ebc4fbull) {
+        if (rt11_fog_frame.grids++ || rt11_fog_frame.lights != 1 ||
+            !rt10_image_target(&ex->color[0], VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 200, 200))
+            return;
+        const uint8_t *uniform = vk_exec_bound_uniform(ex, GFX_STAGE_FS, 3, 6 * 16, 0);
+        if (!uniform) return;
+        float domain[3], xz[2], color[3];
+        memcpy(domain, uniform + 16, sizeof domain);
+        memcpy(xz, uniform + 4 * 16, sizeof xz);
+        memcpy(color, uniform + 5 * 16, sizeof color);
+        if (!(isfinite(rt11_fog_frame.light[1]) && domain[2] > 0 && isfinite(domain[2]) &&
+              fabsf(rt11_fog_frame.light[0] - (domain[0] + xz[0])) < .015f &&
+              fabsf(rt11_fog_frame.light[2] - (domain[1] + xz[1])) < .015f &&
+              rt11_fog_frame.color[0] > 0 && color[0] > 0))
+            return;
+        for (unsigned i = 1; i < 3; ++i) {
+            float from_grid = color[i] * rt11_fog_frame.color[0];
+            float from_volume = rt11_fog_frame.color[i] * color[0];
+            if (!(from_grid > 0 && isfinite(from_grid) && isfinite(from_volume) &&
+                  fabsf(from_grid - from_volume) <= from_grid * .002f))
+                return;
+        }
+        memcpy(rt11_fog_frame.domain, domain, sizeof domain);
+        rt11_fog_frame.inverse_extent = 1.f / (200.f * domain[2]);
+        rt11_fog_frame.grid = ex->color[0].image;
+        rt11_fog_frame.companion_written = state->fs == rt11_fog_variants[0];
+        return;
+    }
+}
+
+static int rt11_fog_matches(VkExec *ex) {
+    const uint8_t *uniform = vk_exec_bound_uniform(ex, GFX_STAGE_FS, 15, 53 * 16, 0);
+    const uint8_t *camera = vk_exec_bound_uniform(ex, GFX_STAGE_FS, 8, 30 * 16, 1);
+    float domain[3], view[12], eye[3];
+    if (!uniform || !camera || rt11_fog_frame.grids != 1 || rt11_fog_frame.lights != 1 || !rt11_fog_frame.grid ||
+        !rt10_image_target(&ex->color[0], VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, 400, 224))
+        return 0;
+    memcpy(view, camera, sizeof view);
+    memcpy(eye, camera + 29 * 16, sizeof eye);
+    if (!vk_rt11_fog_camera_matches(view, rt11_fog_frame.view)) return 0;
+    for (unsigned i = 0; i < 3; ++i)
+        if (!(fabsf(eye[i] - rt11_fog_frame.eye[i]) <= .003f)) return 0;
+    memcpy(domain, uniform + 52 * 16, sizeof domain);
+    if (!(domain[0] == rt11_fog_frame.domain[0] && domain[1] == rt11_fog_frame.domain[1] &&
+          fabsf(domain[2] - rt11_fog_frame.inverse_extent) < 1e-8f))
+        return 0;
+    vk_texture_lock();
+    samp_par sampler;
+    const VkTexImage *grid = rt05_bound_texture(ex, GFX_STAGE_FS, 20, 4, &sampler);
+    const VkTexImage *depth = rt05_bound_texture(ex, GFX_STAGE_FS, 4, 1, NULL);
+    const VkTexImage *medium = rt05_bound_texture(ex, GFX_STAGE_FS, 11, 2, NULL);
+    int match = grid && grid->image == rt11_fog_frame.grid && rt03_clamped_sampler(&sampler) &&
+                sampler.minf == NVN_MIN_FILTER_LINEAR && sampler.magf == NVN_MAG_FILTER_LINEAR &&
+                depth && depth->format == VK_FORMAT_R32_SFLOAT && depth->width == 400 && depth->height == 224 &&
+                medium && medium->format == VK_FORMAT_R16G16_SFLOAT && medium->width == 256 && medium->height == 256;
+    vk_texture_unlock();
+    return match;
+}
+
+int vk_rt11_fog_bound(VkExec *ex) {
+    rt11_fog_frame.consumer_bound = rt11_fog_frame.scene_published &&
+                                    rt11_fog_frame.fence == ex->fence && rt11_fog_matches(ex);
+    return rt11_fog_frame.consumer_bound;
+}
+
+const GfxShader *vk_rt11_fog_shader(VkExec *ex, const VkPipeState *state, VkViewport viewport) {
+    if (!rt11_fog_effect || (!vk_rt03_warm && !vk_dump_geometry_active()) ||
+        !vk_rt11_fog_binding().buffer || state->raster_discard)
+        return NULL;
+    uint64_t fs = shader_hash(state->fs);
+    if (fs == 0xdb085a07307146a2ull && shader_hash(state->vs) == 0x1044ec33b5ebc4fbull) {
+        unsigned mask = vk_pipeline_target_wmask(state, 0);
+        const blend_st *blend = &state->blend[0];
+        // The companion shader isolates the emitter portion that survives this native alpha blend.
+        int alpha_over = (state->color.blend_en & 1) && blend->src_rgb == NVN_BLEND_FUNC_SRC_ALPHA &&
+                         blend->dst_rgb == NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA && blend->eq_rgb == NVN_BLEND_EQUATION_ADD &&
+                         state->color.logic_op == NVN_LOGIC_OP_COPY;
+        if (ex->pass_ncolor == 1 && !ex->depth.image && ex->pass_w == 200 && ex->pass_h == 200 &&
+            rt10_full_frame(ex, state, viewport) && alpha_over &&
+            (mask & 7) == 7 && (vk_rt03_warm || (rt11_fog_frame.fence == ex->fence &&
+            rt11_fog_frame.lights == 1 && rt11_fog_frame.grid_cleared && !rt11_fog_frame.grids)) &&
+            rt10_image_target(&ex->color[0], VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 200, 200))
+            return rt11_fog_variant(0, state->fs);
+    }
+    if (!rt11_fog_raster && fs == 0x26197f3599c778d6ull && shader_hash(state->vs) == 0x9c1ff502c9654844ull &&
+        (vk_rt03_warm || (rt11_fog_frame.scene_published && rt11_fog_frame.fence == ex->fence)) &&
+        rt10_image_target(&ex->color[0], VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, 400, 224))
+        return rt11_fog_variant(1, state->fs);
+    return NULL;
+}
+
+static void rt11_native_pass_draw(VkExec *ex, const VkPipeState *state) {
+    if (!state->fs || state->raster_discard || rt11_timed_native_pass != VK_RT11_PASS_COUNT) return;
+    unsigned pass;
+    if ((rt11_fog_effect || rt11_fog_timing_control) && ex->pass_w == 200 && ex->pass_h == 200 &&
+        (state->fs == rt11_fog_variants[0] || shader_hash(state->fs) == 0xdb085a07307146a2ull))
+        pass = VK_RT11_PASS_GRID;
+    else if ((rt11_fog_effect || rt11_fog_timing_control) && ex->pass_w == 400 && ex->pass_h == 224 &&
+             (state->fs == rt11_fog_variants[1] || shader_hash(state->fs) == 0x26197f3599c778d6ull))
+        pass = VK_RT11_PASS_FOG;
+    else if (vk_rt10_water && ex->pass_w == 800 && ex->pass_h == 448 &&
+             rt11_sunlight_hash(state->fs) == 0xbfc6ac5af20e4579ull)
+        pass = VK_RT11_PASS_SUNLIGHT;
+    else if (vk_rt10_water && ex->color[0].image == rt03_frame.scene &&
+             shader_hash(state->vs) == 0xd9912cbe6b3033b7ull && rt08_native_material(ex) == 35)
+        pass = VK_RT11_PASS_WATER;
+    else return;
+    rt11_timed_native_pass = pass;
+    vk_rt11_native_times_mark(ex, pass, 0);
+}
+
 void vk_dump_draw(VkExec *ex, const VkPipeState *s, VkPipeline p, const VkPipeInfo *info, VkViewport viewport,
                   const p_draw_idx *verified_packet, int measured_replacement) {
     plat_rmutex_lock(&rec_lock);
     if (!active()) goto out;
     pass_draws++;
+    if (vk_rt03_timing && rt11_timing_until_us) rt11_native_pass_draw(ex, s);
     if (rt03_capture && vk_dump_geometry_active()) {
         if (vk_rt05_shadows && (rt03_frame.raster || rt03_frame.device)) {
             // A resumed G-buffer pass can keep producing the published depth pair.
@@ -3799,6 +4634,35 @@ void vk_dump_draw(VkExec *ex, const VkPipeState *s, VkPipeline p, const VkPipeIn
             for (unsigned i = 0; i < ex->pass_ncolor; i++)
                 if (vk_pipeline_target_wmask(s, (int)i)) rt08_image_write(ex->color[i].image);
             if (s->ds.dt && s->ds.dw) rt08_image_write(ex->depth.image);
+        }
+    }
+    if (rt11_fog_frame.grid && s->fs && !s->raster_discard) {
+        GfxShaderIo outputs[32];
+        unsigned writes = gfx_shader_outputs(s->fs, outputs);
+        for (unsigned i = 0; i < ex->pass_ncolor; ++i)
+            if ((writes & (1u << i)) && vk_pipeline_target_wmask(s, (int)i) &&
+                !ex->color[i].level && !ex->color[i].base_layer)
+                rt11_fog_grid_write(ex, ex->color[i].image);
+    }
+    if (rt11_fog_samples && (ex->pass_w == 800 || ex->pass_w == 200 || ex->pass_w == 400)) {
+        if (vk_rt11_fog_visual && ex->fence == rt11_fog_frame.fence) {
+            uint64_t fs = shader_hash(s->fs);
+            if (s->fs && ex->pass_w == 400 && ex->pass_h == 224 &&
+                (s->fs == rt11_fog_variants[1] || fs == 0x26197f3599c778d6ull))
+                rt11_fog_frame.visual_fog = ex->color[0].image;
+            if (ex->pass_w == 800 && ex->pass_h == 448 && fs == 0x94061e5d85607528ull)
+                rt11_fog_frame.visual_half = ex->color[0].image;
+        }
+        if (s->fs && s->fs == rt11_fog_variants[1]) {
+            if (rt11_fog_frame.consumer_bound) {
+                rt11_fog_frame.fog_output = ex->color[0].image;
+                if (!vk_rt03_timing) rt_log("rt11: fog fragment bound current scene and companion light grid");
+            } else if (!vk_rt03_timing) rt_log("rt11: native fog bindings unavailable for visibility");
+        } else {
+            rt11_fog_inputs(ex, s);
+            if (!vk_rt03_timing && shader_hash(s->fs) == 0x26197f3599c778d6ull && rt11_fog_matches(ex))
+                rt_log("rt11: native fog emitter at %a %a %a, grid cell %.4g m", (double)rt11_fog_frame.light[0],
+                       (double)rt11_fog_frame.light[1], (double)rt11_fog_frame.light[2], (double)rt11_fog_frame.domain[2]);
         }
     }
     if (vk_rt03_timing) goto out;
@@ -3898,18 +4762,74 @@ static void rt07_copy_resolved_depth(VkExec *ex) {
     rt07_points.depth_copied = 1;
 }
 
+static void rt11_fog_visual_target(VkExec *ex, const VkExecTarget *target, const char *layer) {
+    if (!target->img || !(target->img->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || target->samples != 1 ||
+        target->level || target->base_layer || target->layers != 1)
+        return;
+    char name[96];
+    snprintf(name, sizeof name, "rt11-fog-sweep-%02u-%s", rt04_step, layer);
+    const char *failure = copy_out(ex, target->image, target->format, target->aspect, 0, 0,
+                                  target->width, target->height, 1, name);
+    if (failure) rt_log("rt11: %s capture failed: %s", name, failure);
+}
+
+static void rt11_fog_pass_end(VkExec *ex) {
+    if (rt11_fog_effect && rt11_fog_frame.fence == ex->fence && rt11_fog_frame.lights == 1 &&
+        !rt11_fog_frame.grids && !rt11_fog_frame.grid_cleared)
+        rt11_fog_frame.grid_cleared = vk_rt11_fog_clear_grid(ex);
+    if (vk_rt11_fog_visual && ex->fence == rt11_fog_frame.fence) {
+        if (rt11_fog_frame.visual_fog && rt11_fog_frame.visual_fog == ex->color[0].image) {
+            if (vk_rt11_fog_visual == 1) {
+                rt11_fog_visual_target(ex, &ex->color[0], "quarter");
+                if (ex->depth.image) rt11_fog_visual_target(ex, &ex->depth, "depth");
+            }
+            rt11_fog_frame.visual_fog = VK_NULL_HANDLE;
+            rt_log("rt11: visual slot %u at world %lld us", rt04_step, (long long)frame_step_world_us());
+        }
+        if (rt11_fog_frame.visual_half && rt11_fog_frame.visual_half == ex->color[0].image) {
+            if (vk_rt11_fog_visual == 1) rt11_fog_visual_target(ex, &ex->color[0], "half");
+            rt11_fog_frame.visual_half = VK_NULL_HANDLE;
+        }
+    }
+    if (vk_rt11_fog_geometry && vk_dump_geometry_active() && !rt11_fog_frame.scene_attempted &&
+        rt11_fog_frame.fence == ex->fence && rt11_fog_frame.grids == 1 &&
+        rt11_fog_frame.grid && ex->color[0].image == rt11_fog_frame.grid) {
+        rt11_fog_frame.scene_attempted = 1;
+        vk_rt11_fog_record_scene(ex, rt11_fog_frame.view, rt11_fog_frame.eye);
+        if (rt11_fog_frame.companion_written)
+            rt11_fog_frame.scene_published = vk_rt11_fog_publish(ex, rt11_fog_frame.light, rt11_fog_frame.eye);
+    }
+    if (vk_rt11_fog_geometry && rt11_fog_frame.fence == ex->fence && rt11_fog_frame.fog_output &&
+        rt11_fog_frame.fog_output == ex->color[0].image) {
+        vk_rt11_fog_finish(ex);
+        rt11_fog_frame.fog_output = VK_NULL_HANDLE;
+    }
+}
+
 void vk_dump_pass_end(VkExec *ex) {
     plat_rmutex_lock(&rec_lock);
     if (!active()) goto out;
+    if (rt11_solar_depth_pending && (pass_draws != 1 || rt11_solar_pass_written ||
+        !rt11_solar_depth || !vk_rt11_solar_clear_coverage(ex, rt11_solar_capture - 1)))
+        rt11_solar_depth = VK_NULL_HANDLE;
+    rt11_solar_depth_pending = 0;
     if (vk_rt09_diffuse) vk_rt09_composite_end(ex);
     int n = seq++;
     if (vk_rt03_timing) {
+        if (rt11_timing_until_us) {
+            if (rt11_timed_native_pass != VK_RT11_PASS_COUNT) {
+                vk_rt11_native_times_mark(ex, rt11_timed_native_pass, 1);
+                rt11_timed_native_pass = VK_RT11_PASS_COUNT;
+            }
+            vk_rt11_native_times_begin_frame(ex);
+        }
         if (vk_dump_geometry_active()) {
             if (vk_rt10_water) {
                 rt10_glass_pass_end(ex);
                 rt10_glass_source_end(ex);
             }
             vk_scene_capture_pass_end(ex, (unsigned)n);
+            if (vk_rt11_fog_geometry) rt11_fog_pass_end(ex);
             rt03_lighting_end(ex, n);
             if (vk_rt07_local) rt07_copy_resolved_depth(ex);
         }
@@ -3919,6 +4839,7 @@ void vk_dump_pass_end(VkExec *ex) {
     if (vk_rt10_water && vk_dump_geometry_active()) rt10_glass_source_end(ex);
     uint64_t sig = targets_sig(ex);
     int geometry = vk_dump_geometry_active() && vk_scene_capture_pass_end(ex, (unsigned)n);
+    if (vk_rt11_fog_geometry) rt11_fog_pass_end(ex);
     pass_decide(!geometry && skip_runs && sig == last_targets);
     last_targets = sig;
     // The pass has ended, but its feedback attachments still need GENERAL for the image copies.
@@ -3947,6 +4868,7 @@ void vk_dump_pass_end(VkExec *ex) {
     fflush(passes_f);
     nents = ents_over = pass_draws = rt07_points.no_color_depth_draws = 0;
 out:
+    rt11_solar_pass_written = rt11_solar_light_draws = 0;
     plat_rmutex_unlock(&rec_lock);
 }
 
@@ -4116,20 +5038,41 @@ void vk_dump_init(int before_guest) {
         const char *debug = cfg_get(vk_rt06_ambient ? "TOTK_RT06_DEBUG" : "TOTK_RT05_DEBUG");
         vk_rt05_debug = debug && !strcmp(debug, "1");
     }
-    const char *material = diffuse && *diffuse ? diffuse : water && *water ? water : cfg_get("TOTK_DUMP_RT08");
+    const char *fog_stage = cfg_get("TOTK_DUMP_RT11");
+    const char *material = diffuse && *diffuse ? diffuse : water && *water ? water :
+                           fog_stage && *fog_stage ? fog_stage : cfg_get("TOTK_DUMP_RT08");
     int material_requested = material && *material && !requested && !(dynamic && *dynamic) && !(shadow && *shadow);
     const char *geometry = requested ? burst : dynamic && *dynamic ? dynamic :
                            shadow && *shadow ? shadow : material_requested ? material : cfg_get("TOTK_DUMP_RT02");
     if (geometry && *geometry) {
         int rt04 = requested || (dynamic && *dynamic);
         vk_rt08_capture = material_requested;
+        rt11_fog_effect = material_requested && fog_stage && material == fog_stage;
+        const char *fog = material_requested ? cfg_get("TOTK_RT11_FOG_SAMPLES") : NULL;
+        rt11_fog_samples = rt11_fog_effect || (fog && !strcmp(fog, "1"));
         const char *trace = material_requested ? cfg_get("TOTK_RT08_TRACE") : NULL;
         const char *reflections = material_requested ? cfg_get("TOTK_RT08_REFLECTIONS") : NULL;
         vk_rt09_diffuse = material_requested && diffuse && *diffuse;
         vk_rt10_water = material_requested && !vk_rt09_diffuse && water && *water;
+        const char *solar_paths = vk_rt10_water ? cfg_get("TOTK_RT11_SOLAR_PATHS") : NULL;
+        int caustics = vk_rt10_water && cfg_get("TOTK_RT11_CAUSTICS") && cfg_bool("TOTK_RT11_CAUSTICS");
+        rt11_solar_capture = caustics || (solar_paths && !strcmp(solar_paths, "3")) ? 3 :
+                             !timing && solar_paths && !strcmp(solar_paths, "2") ? 2 :
+                             !timing && solar_paths && !strcmp(solar_paths, "1");
         vk_rt09_history_debug = vk_rt09_diffuse && cfg_get("TOTK_RT09_DEBUG") && cfg_bool("TOTK_RT09_DEBUG");
         vk_rt08_screen = vk_rt10_water || vk_rt09_diffuse || (reflections && !strcmp(reflections, "1"));
         vk_rt08_trace = vk_rt08_screen || (trace && !strcmp(trace, "1"));
+        const char *fog_geometry = rt11_fog_samples && !vk_rt08_trace && !timing ? cfg_get("TOTK_RT11_FOG_GEOMETRY") : NULL;
+        rt11_fog_effect = rt11_fog_effect && !vk_rt08_trace;
+        const char *visual = rt11_fog_effect && timing ? cfg_get("TOTK_RT11_FOG_VISUAL") : NULL;
+        vk_rt11_fog_visual = visual && !strcmp(visual, "2") ? 2 : visual && !strcmp(visual, "1");
+        const char *fog_raster = rt11_fog_effect && timing ? cfg_get("TOTK_RT11_FOG_RASTER") : NULL;
+        rt11_fog_raster = fog_raster && !strcmp(fog_raster, "1");
+        rt11_fog_timing_control = rt11_fog_raster && !vk_rt11_fog_visual;
+        if (rt11_fog_timing_control) rt11_fog_effect = rt11_fog_samples = vk_rt08_capture = 0;
+        const char *audit = vk_rt11_fog_visual && !rt11_fog_raster ? cfg_get("TOTK_RT11_FOG_AUDIT") : NULL;
+        vk_rt11_fog_audit = audit && !strcmp(audit, "1");
+        vk_rt11_fog_geometry = (rt11_fog_effect && !timing) || (fog_geometry && !strcmp(fog_geometry, "1"));
         unsigned limit = rt04 && !requested ? sizeof rt04_times / sizeof *rt04_times :
                          vk_rt09_history_debug && timing ? 2 : 1;
         rt04_steps = capture_times(geometry, rt04_times, limit);
@@ -4142,11 +5085,25 @@ void vk_dump_init(int before_guest) {
             rt_log("rt02 capture: cannot create a fresh output directory under the executable's build directory");
         else {
             geometry_world_us = rt04_times[0];
+            const char *timing_ms = timing && vk_rt11_fog_visual != 1 && (rt11_fog_effect || rt11_fog_timing_control || vk_rt10_water) ?
+                                    cfg_get("TOTK_RT11_TIMING_MS") : NULL;
+            if (timing_ms) {
+                char *end;
+                unsigned long ms = strtoul(timing_ms, &end, 10);
+                if (!*end && ms && ms <= 120000)
+                    rt11_timing_until_us = geometry_world_us + (int64_t)ms * 1000;
+            }
             vk_rt04_capture = rt04 || vk_rt08_trace;
             vk_rt04_tracking = !vk_rt09_diffuse && rt04_steps > 1;
             if (vk_rt09_diffuse) rt09_windows = rt04_steps;
             if (requested) rt04_steps = RT05_FRAMES;
-            if (vk_rt08_screen && timing) rt04_steps = RT08_TIMING_FRAMES;
+            if ((vk_rt08_screen || rt11_fog_effect) && timing) rt04_steps = RT08_TIMING_FRAMES;
+            const char *visual_frames = vk_rt11_fog_visual ? cfg_get("TOTK_RT11_FOG_VISUAL_FRAMES") : NULL;
+            if (visual_frames) {
+                char *end;
+                unsigned long frames = strtoul(visual_frames, &end, 10);
+                if (!*end && frames >= RT08_TIMING_FRAMES && frames <= 96) rt04_steps = (unsigned)frames;
+            }
             const char *probe = rt04 && !requested && !timing ? cfg_get("TOTK_RT04_PROBE_INDICES") : NULL;
             if (probe && *probe) {
                 char *end;
@@ -4166,6 +5123,10 @@ void vk_dump_init(int before_guest) {
     const char *e = cfg_get("TOTK_DUMP");
     dump_frame = geometry_world_us ? UINT64_MAX : e && *e ? strtoull(e, NULL, 10) : 0;
     if (!dump_frame) return;
+    if ((rt11_fog_effect || rt11_fog_timing_control) && timing) {
+        vk_rt03_timing = 1;
+        return;
+    }
     if (requested || (rt03_capture && timing)) {
         if (!rt03_shadows) return;
         if (vk_rt07_local) {
@@ -4191,6 +5152,13 @@ void vk_dump_init(int before_guest) {
         if (diffuse_startup) rt_log("rt09: diffuse pipelines ready before guest startup in %llu ms",
                                   (unsigned long long)(plat_now_ms() - started));
         if (water_startup) {
+            if (rt11_solar_capture == 3) {
+                uint64_t solar_started = plat_now_ms();
+                if (vk_rt11_solar_prepare(2))
+                    rt_log("rt11: shore resources ready before guest startup in %llu ms",
+                           (unsigned long long)(plat_now_ms() - solar_started));
+                else rt11_solar_capture = 0;
+            }
             if (vk_rt10_prepare_glass())
                 rt_log("rt10: glass pipeline and timing buffers ready before guest startup in %llu ms",
                        (unsigned long long)(plat_now_ms() - started));
@@ -4253,7 +5221,22 @@ void vk_dump_present(uint64_t frame) {
         int64_t world_us = frame_step_world_us();
         int64_t remaining = geometry_world_us - world_us;
         int rt09_first_warm = 0;
-        // RT07 avoids taking allocator headroom from the guest's title screen and first load.
+        if (vk_rt03_timing && rt11_timing_until_us && world_us > 0 && remaining <= 2000000)
+            vk_rt11_native_times_prepare();
+        // Enable the fog capture resources in the scene warmup, after the common native start.
+        if (rt11_fog_effect && vk_rt03_timing && !vk_rt11_fog_binding().buffer &&
+            world_us > 0 && remaining <= 2000000) {
+            vk_rt11_fog_geometry = 1;
+            if (!vk_scene_capture_supported() || !vk_sun_shadow_prepare() ||
+                !vk_rt11_fog_binding().buffer || !vk_scene_capture_allocate(1)) {
+                rt_log("rt11: fog resources unavailable, retaining native fog");
+                vk_scene_capture_finish(NULL);
+                dump_frame = geometry_world_us = 0;
+                vk_rt03_timing = vk_rt11_fog_geometry = 0;
+                return;
+            }
+            rt_log("rt11: fog resources ready at world %lld us", (long long)world_us);
+        }
         if (vk_rt07_local && !rt07_resources_ready && world_us > 0 && remaining <= 2000000) {
             uint64_t started = plat_now_ms();
             if (!vk_scene_capture_supported() || !vk_sun_shadow_prepare() || !vk_scene_capture_allocate(1)) {
@@ -4291,10 +5274,11 @@ void vk_dump_present(uint64_t frame) {
             if (vk_rt03_timing) vk_dump_armed = 1;
         }
         // Warm capture variants near the requested scene, after unrelated load-time pipeline work.
-        vk_rt03_warm = vk_rt03_timing && world_us > 0 && remaining > 50000 &&
+        vk_rt03_warm = vk_rt03_timing && !rt11_fog_timing_control && world_us > 0 && remaining > 50000 &&
                        (rt09_first_warm || !(frame & 31)) &&
-                       (!(rt05_burst || vk_rt07_local || vk_rt09_diffuse || vk_rt10_water) ||
-                        (remaining <= 2000000 && (vk_rt07_local || vk_rt09_diffuse || vk_rt10_water || rt05_mode()) &&
+                       (!(rt05_burst || vk_rt07_local || vk_rt09_diffuse || vk_rt10_water || rt11_fog_effect) ||
+                        (remaining <= 2000000 &&
+                         (vk_rt07_local || vk_rt09_diffuse || vk_rt10_water || rt11_fog_effect || rt05_mode()) &&
                          vk_scene_capture_supported()));
         if (rt05_burst && vk_rt03_warm) {
             static int reported;
@@ -4314,10 +5298,17 @@ void vk_dump_present(uint64_t frame) {
         if (vk_rt09_history_debug && vk_sync_fence_wait(vk_sync_issued(), UINT64_MAX))
             vk_rt09_save_history(dir, rt04_step + RT08_TIMING_FRAMES * rt09_window, frame);
         if (vk_rt07_local) rt07_present_points();
-        int next_frame = (rt05_burst || vk_rt07_local || vk_rt08_screen) && ++rt04_step < rt04_steps;
+        int next_frame = 0;
+        if (rt05_burst || vk_rt07_local || vk_rt08_screen || rt11_fog_effect || rt11_fog_timing_control) {
+            ++rt04_step;
+            next_frame = rt11_timing_until_us ? frame_step_world_us() < rt11_timing_until_us :
+                         rt04_step < rt04_steps;
+        }
         if (next_frame || rt09_window + 1 < rt09_windows) {
             // RT04 owns one host-written caster arena. Its last reader must retire before the next scene records.
             if (vk_sync_fence_wait(vk_sync_issued(), UINT64_MAX)) {
+                if (vk_rt11_fog_visual) vk_rt11_fog_save(dir, rt04_step - 1);
+                if (vk_rt11_fog_audit && rt04_step == 1) vk_scene_capture_write(dir);
                 vk_scene_capture_reset();
                 geometry_started = finished = seq = 0;
                 dump_frame = frame + 1;
@@ -4343,6 +5334,8 @@ void vk_dump_present(uint64_t frame) {
             rt03_light = (typeof(rt03_light)){0};
             return;
         }
+        if (vk_rt11_fog_visual && vk_sync_fence_wait(vk_sync_issued(), UINT64_MAX))
+            vk_rt11_fog_save(dir, rt04_step - 1);
         vk_rt03_timing = 0;
         // The selected present follows every replay submission that can read these resources.
         vk_completion_add(vk_sync_issued(), rt03_timing_complete, NULL);
@@ -4356,6 +5349,7 @@ void vk_dump_present(uint64_t frame) {
         if (rt03_capture) vk_sun_shadow_save_mode(dir);
         if (vk_rt08_trace) vk_rt08_save_hits(dir);
         if (vk_rt10_water) vk_rt10_glass_save(dir);
+        if (rt11_solar_capture) vk_rt11_solar_save(dir);
         vk_scene_capture_finish(dir);
     }
     plat_mutex_lock(&img_lock);

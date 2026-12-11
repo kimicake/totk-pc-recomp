@@ -14,6 +14,23 @@ Recover the supported fog volume or sample positions, density, and light inputs.
 
 Use the verified water interface and direct-light input to trace refracted paths onto supported submerged geometry. Start with a shallow synthetic pool and a controlled rippled surface. Limit energy, range, and sample count, and keep the result on eligible receivers. Compare with the game's existing underwater light pattern before combining contributions.
 
+## Native capture scope
+
+The fog capture supports the Depths local-light grid paired with its 400×224 fog draw. The matching emitter,
+camera, opaque geometry and density come from the current submission. A blocked segment removes one
+sample's owned scattering. The original draw computes extinction and depth and the native half-size pass
+reconstructs the fog. An unverified input keeps native fog.
+
+The shore capture supports the class-51 water interface and eligible shallow opaque receivers. The native
+sunlight attachment and the corresponding current-frame fragment write certify the incident source.
+The camera and sunlight rays must reach the same receiver
+through the verified water and depth guides. A local wave footprint gives a signed correction limited to two
+percent of the eligible light. The class-35 composite applies it alongside available RT10 transport.
+A missing guide, a mismatched receiver or zero direct light leaves the native contribution in place.
+
+Run `totk.exe --probe-rt11-fog` and `totk.exe --probe-rt11-caustic` with `TOTK_VK_RAY_QUERY=1` for the
+original volume and pool fixtures. The stage's runtime capture switches are in [settings](../../settings.md).
+
 ## Acceptance and handoff
 
 - A synthetic opaque blocker casts a shadow into a lit volume. The unblocked region retains its original scattering and moving the blocker clears prior shadow history.

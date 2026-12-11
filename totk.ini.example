@@ -694,3 +694,5 @@
 # RT05 developer capture uses TOTK_DUMP_RT05, TOTK_RT05_SHADOWS and TOTK_RT05_DEBUG.
 # RT07 developer capture uses TOTK_DUMP_RT07 and TOTK_VK_RAY_QUERY in the environment.
 # RT08 uses TOTK_DUMP_RT08 and TOTK_VK_RAY_QUERY. Set TOTK_RT08_TRACE=1 for material hits or TOTK_RT08_REFLECTIONS=1 for the reflection diagnostic.
+# RT11 local fog uses TOTK_DUMP_RT11. Shore caustics use TOTK_RT11_CAUSTICS=1 with TOTK_DUMP_RT10.
+# Set TOTK_RT03_TIMING=1 for a 16-frame timing burst.

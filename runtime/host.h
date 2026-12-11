@@ -433,6 +433,8 @@ int probe_rt08_hit(void);
 int probe_rt09_gi(void);
 int probe_rt10_water(void);
 int probe_rt10_thin(void);
+int probe_rt11_fog(void);
+int probe_rt11_caustic(void);
 int vk_scene_output_path(const char *requested, char *output, size_t cap, int directory);
 int probe_ray_query(void);                                // vk_ray_probe.c
 int probe_vkdevice(void);                                 // vk_device.c

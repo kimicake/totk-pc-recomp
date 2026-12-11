@@ -21,6 +21,9 @@
 #include "rt09_fixture_spv.h"
 #include "rt10_fixture_spv.h"
 #include "rt10_thin_fixture_spv.h"
+#include "rt11_fog_fixture_spv.h"
+#include "rt11_caustic_fixture_spv.h"
+#include "rt11_solar_spv.h"
 #include "rt10_water_spv.h"
 #include "rt10_water_scan_spv.h"
 #include "rt10_water_color_spv.h"
@@ -1223,6 +1226,163 @@ static int probe_rt10_interface(int thin) {
 int probe_rt10_water(void) { return probe_rt10_interface(0); }
 int probe_rt10_thin(void) { return probe_rt10_interface(1); }
 
+typedef struct {
+    float eye_entry[4], view_depth[4], light_range[4], exit_density[4];
+} FogFixtureSample;
+_Static_assert(sizeof(FogFixtureSample) == 64, "RT11 fog fixture sample layout");
+
+static int fog_fixture(RayProbe *p) {
+    // The sheet at y=1 shades exactly the first metre of the slab at x=0.
+    static const RayTriangle blocker[] = {
+        {{{-.5f, 1, 0}, {.5f, 1, 0}, {.5f, 1, 2}}},
+        {{{-.5f, 1, 0}, {.5f, 1, 2}, {-.5f, 1, 2}}},
+    };
+    static const FogFixtureSample samples[] = {
+        {{0, 0, 0, 1}, {0, 0, 1, 8},  {0, 1, 0, 4},    {5, .3f}},
+        {{2, 0, 0, 1}, {0, 0, 1, 8},  {0, 1, 0, 4},    {5, .3f}},
+        {{0, 0, 0, 1}, {0, 0, 1, 3},  {0, 1, 0, 4},    {5, .3f}},
+        {{0, 0, 0, 1}, {0, 0, 1, .5f}, {0, 1, 0, 4},    {5, .3f}},
+        {{0, 0, 0, 1}, {0, 0, 1, 8},  {0, 1, 0, .75f}, {5, .3f}},
+        {{0, 0, 0, 1}, {0, 0, 1, 8},  {0, 1, 0, 4},    {5, 0}},
+    };
+    static const float ambient[] = {.10f, .15f, .20f}, direct[] = {.60f, .40f, .25f};
+    enum { TRIANGLES = sizeof blocker / sizeof *blocker, SAMPLES = sizeof samples / sizeof *samples };
+    SceneBuild scene;
+    float result[SAMPLES][4];
+    if (!scene_prepare(p, &scene, TRIANGLES, SAMPLES, NULL)) return 0;
+    int ok = 1;
+    for (unsigned frame = 0; frame < 2; ++frame) {
+        const VkTransformMatrixKHR transform = {.matrix = {{1, 0, 0, 2.f * frame}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
+        if (!scene_step(p, &scene, blocker, frame ? 0 : TRIANGLES, transform, 1, samples, SAMPLES, result)) return 0;
+        for (unsigned i = 0; i < SAMPLES; ++i) {
+            const FogFixtureSample *s = &samples[i];
+            float length = fmaxf(0, fminf(s->exit_density[0], s->view_depth[3]) - s->eye_entry[3]);
+            float density = s->exit_density[1];
+            float extinction = expf(-density * length);
+            int shadow = frame ? i == 1 : i == 0 || i == 2;
+            float lost = shadow ? 1 - expf(-density) : 0;
+            int correct = fabsf(result[i][3] - extinction) < 1e-5f;
+            for (unsigned j = 0; j < 3; ++j) {
+                float expected = ambient[j] * (1 - extinction) + direct[j] * (1 - extinction - lost);
+                correct &= fabsf(result[i][j] - expected) < 1e-5f;
+            }
+            printf("probe-rt11-fog: frame %u sample %u, red %.6f, transmittance %.6f (%s)\n",
+                   frame, i, result[i][0], result[i][3], correct ? "passed" : "FAILED");
+            ok &= correct;
+        }
+    }
+    return ok;
+}
+
+typedef struct {
+    float origin_range[4], incident[4], normal_energy[4];
+} CausticFixtureSample;
+_Static_assert(sizeof(CausticFixtureSample) == 48, "RT11 caustic fixture sample layout");
+
+static int caustic_fixture(RayProbe *p) {
+    static const RayTriangle pool[] = {
+        {{{-1, -1.5f, -1}, {7, -1.5f, -1}, {7, -1.5f, 1}}},
+        {{{-1, -1.5f, -1}, {7, -1.5f,  1}, {-1, -1.5f, 1}}},
+        {{{5.5f, 1, -1}, {6.5f, 1, -1}, {6, 1, 1}}},
+        {{{4, -.5f, -1}, {5, -.5f, -1}, {4.5f, -.5f, 1}}},
+    };
+    static const CausticFixtureSample controls[] = {
+        {{2, 0,  0, 2.5f}, {0, -1, 0}, {0, 1, 0, 0}}, // No direct light.
+        {{6, 0,  0, 2.5f}, {0, -1, 0}, {0, 1, 0, 1}}, // A blocker above the interface.
+        {{0, 0,  0, 1.0f}, {0, -1, 0}, {0, 1, 0, 1}}, // Floor beyond the range.
+        {{4.5f, 0, 0, 2.5f}, {0, -1, 0}, {0, 1, 0, 1}}, // First hit lacks floor eligibility.
+    };
+    enum { BINS = 64, CONTROLS = sizeof controls / sizeof *controls,
+           SAMPLES = 2 * BINS + CONTROLS, TRIANGLES = sizeof pool / sizeof *pool };
+    CausticFixtureSample samples[SAMPLES];
+    float result[SAMPLES][4];
+    for (unsigned i = 0; i < 2 * BINS; ++i) {
+        double x = (i % BINS + .5) / 16, phase = 6.283185307179586 * x;
+        double amplitude = i < BINS ? 0 : .035;
+        double height = amplitude * cos(phase), slope = -6.283185307179586 * amplitude * sin(phase);
+        double inverse = 1 / hypot(1, slope);
+        samples[i] = (CausticFixtureSample){{x, height, 0, 2.5f}, {0, -1, 0},
+                                           {-slope * inverse, inverse, 0, 1}};
+    }
+    memcpy(samples + 2 * BINS, controls, sizeof controls);
+    SceneBuild scene;
+    const VkTransformMatrixKHR identity = {.matrix = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
+    if (!scene_prepare(p, &scene, TRIANGLES, SAMPLES, NULL) ||
+        !scene_step(p, &scene, pool, TRIANGLES, identity, 1, samples, SAMPLES, result)) return 0;
+
+    unsigned count[2][BINS] = {{0}};
+    double total[2] = {0};
+    for (unsigned i = 0; i < 2 * BINS; ++i) {
+        const CausticFixtureSample *s = &samples[i];
+        // For a vertical incident ray, the exit angle to vertical is the difference of the two angles to the normal.
+        double incident = atan2(s->normal_energy[0], s->normal_energy[1]);
+        double refracted = asin(sin(incident) / 1.333);
+        double tilt = refracted - incident;
+        double depth = (1.5 + s->origin_range[1]);
+        double expected_x = s->origin_range[0] + depth * tan(tilt);
+        double path = depth / cos(tilt);
+        double c1 = cos(incident), c2 = cos(refracted);
+        double rs = (c1 - 1.333 * c2) / (c1 + 1.333 * c2);
+        double rp = (1.333 * c1 - c2) / (1.333 * c1 + c2);
+        double expected_energy = (1 - .5 * (rs * rs + rp * rp)) * exp(-.12 * path);
+        if (!(fabs(result[i][0] - expected_x) < 1e-5 && fabs(result[i][1] + 1.5) < 1e-5 &&
+              fabs(result[i][2]) < 1e-5 && fabs(result[i][3] - expected_energy) < 1e-5 &&
+              result[i][0] >= 0 && result[i][0] < BINS / 16.0f)) {
+            printf("probe-rt11-caustic: sample %u missed the Snell reference (%.6f %.6f, expected %.6f %.6f)\n",
+                   i, result[i][0], result[i][3], expected_x, expected_energy);
+            return 0;
+        }
+        count[i / BINS][(unsigned)(16 * result[i][0])]++;
+        total[i / BINS] += result[i][3];
+    }
+    unsigned focused = 0, gaps = 0;
+    for (unsigned j = 0; j < BINS; ++j) {
+        if (count[0][j] != 1) return 0;
+        focused += count[1][j] > 1;
+        gaps += count[1][j] == 0;
+    }
+    for (unsigned i = 2 * BINS; i < SAMPLES; ++i)
+        for (unsigned j = 0; j < 4; ++j)
+            if (result[i][j] != 0) return 0;
+
+    printf("probe-rt11-caustic: flat %.6f, rippled %.6f, focused bins %u, empty bins %u\n",
+           total[0], total[1], focused, gaps);
+    return focused == 8 && gaps == 8 && fabs(total[1] / total[0] - 1) < .001;
+}
+
+int probe_rt11_caustic(void) {
+    if (!vk_init()) return 1;
+    VkCtx *c = vk_ctx();
+    const RayFixture fixture = {rt11_caustic_fixture_spv, sizeof rt11_caustic_fixture_spv,
+                                sizeof(CausticFixtureSample), 4 * sizeof(float)};
+    RayProbe p = {.ctx = c, .budget = 64u << 20, .fixture = &fixture};
+    int enabled = c->ray_scratch_alignment != 0;
+    int ok = !enabled || caustic_fixture(&p);
+    ray_release(&p);
+    vk_mem_shutdown();
+    vk_shutdown();
+    long errors = vk_validation_errors_total();
+    printf("probe-rt11-caustic: %s (%u dispatches, %ld validation errors)\n",
+           !ok || errors ? "FAILED" : enabled ? "passed" : "skipped", p.dispatches, errors);
+    return !ok || errors;
+}
+
+int probe_rt11_fog(void) {
+    if (!vk_init()) return 1;
+    VkCtx *c = vk_ctx();
+    const RayFixture fixture = {rt11_fog_fixture_spv, sizeof rt11_fog_fixture_spv, sizeof(FogFixtureSample), 16};
+    RayProbe p = {.ctx = c, .budget = 64u << 20, .fixture = &fixture};
+    int enabled = c->ray_scratch_alignment != 0;
+    int ok = !enabled || fog_fixture(&p);
+    ray_release(&p);
+    vk_mem_shutdown();
+    vk_shutdown();
+    long errors = vk_validation_errors_total();
+    printf("probe-rt11-fog: %s (%u dispatches, %ld validation errors)\n",
+           !ok || errors ? "FAILED" : enabled ? "passed" : "skipped", p.dispatches, errors);
+    return !ok || errors;
+}
+
 // ---- RT03 one-frame replay integration
 
 _Static_assert(sizeof(VkSunReceiverParams) == 100, "sun visibility push constants");
@@ -1275,6 +1435,14 @@ static struct {
     VkSampler sampler;
     PFN_vkCmdPushDescriptorSetKHR push;
     int ready, mode_copied, filter_copied, dispatched;
+    int rt11_fog_counted;
+    SunPipeline rt11_solar;
+    RayBuffer rt11_paths, rt11_solar_counts, rt11_solar_coverage;
+    VkQueryPool rt11_solar_times;
+    uint64_t rt11_solar_time_mask;
+    int rt11_solar_tried, rt11_solar_recorded, rt11_solar_coverage_claimed;
+    uint64_t rt11_caustic_fence, rt11_solar_coverage_fence;
+    VkDeviceSize rt11_solar_bytes;
 } sunlight;
 
 // Span shared with sun_casters.comp. The second packed instance's mask shares word 28.
@@ -1538,6 +1706,75 @@ static int rt08_scene_prepare(RayProbe *p) {
     return 1;
 }
 
+enum { RT11_FOG_GRID_SIZE = 200, RT11_FOG_GRID_OFFSET = 32,
+       RT11_FOG_BYTES = RT11_FOG_GRID_OFFSET + RT11_FOG_GRID_SIZE * RT11_FOG_GRID_SIZE * 16,
+       RT11_FOG_PROOF_CAPACITY = 400 * 224, RT11_FOG_PROOF_STRIDE = 3 * 16,
+       RT11_FOG_PROOF_BYTES = RT11_FOG_PROOF_CAPACITY * RT11_FOG_PROOF_STRIDE,
+       RT11_FOG_AUDIT_BYTES = 2 * RT11_FOG_PROOF_CAPACITY * 16 };
+
+static struct {
+    VkQueryPool pool;
+    uint64_t mask, frame;
+    unsigned started, finished;
+    int attempted;
+} rt11_native_times;
+
+void vk_rt11_native_times_prepare(void) {
+    if (rt11_native_times.attempted) return;
+    rt11_native_times.attempted = 1;
+    RayProbe clock = {.ctx = vk_ctx()};
+    scene_timestamps(&clock, 2 * VK_RT11_PASS_COUNT);
+    rt11_native_times.pool = clock.timestamps;
+    rt11_native_times.mask = clock.timestamp_mask;
+}
+
+void vk_rt11_native_times_begin_frame(VkExec *ex) {
+    uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
+    if (!rt11_native_times.pool || rt11_native_times.frame == frame) return;
+    rt11_native_times.frame = frame;
+    rt11_native_times.started = rt11_native_times.finished = 0;
+    rc_vkCmdResetQueryPool(ex->cb, rt11_native_times.pool, 0, 2 * VK_RT11_PASS_COUNT);
+    ex->recorded++;
+}
+
+void vk_rt11_native_times_mark(VkExec *ex, unsigned pass, int end) {
+    uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
+    if (!rt11_native_times.pool || rt11_native_times.frame != frame) return;
+    unsigned bit = 1u << pass;
+    if (end ? !(rt11_native_times.started & bit) || (rt11_native_times.finished & bit) :
+               (rt11_native_times.started & bit))
+        return;
+    VkPipelineStageFlags2 stage = pass < VK_RT11_PASS_GRID_CLEAR ? VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT :
+                                  VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    rc_vkCmdWriteTimestamp2(ex->cb, stage, rt11_native_times.pool, 2 * pass + (unsigned)(end != 0));
+    if (end) rt11_native_times.finished |= bit;
+    else rt11_native_times.started |= bit;
+    ex->recorded++;
+}
+
+static void rt11_native_times_report(void) {
+    if (!rt11_native_times.finished) return;
+    VkCtx *ctx = vk_ctx();
+    static const char *const names[VK_RT11_PASS_COUNT] = {
+        "light grid", "fog fragment", "water composite", "sunlight writer",
+        "fog grid clear", "fog header", "sunlight coverage clear"};
+    for (unsigned pass = 0; pass < VK_RT11_PASS_COUNT; ++pass) {
+        if (!(rt11_native_times.finished & (1u << pass))) continue;
+        uint64_t ticks[2];
+        if (vkGetQueryPoolResults(ctx->device, rt11_native_times.pool, 2 * pass, 2, sizeof ticks,
+                                  ticks, sizeof *ticks, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            double ms = ((ticks[1] - ticks[0]) & rt11_native_times.mask) * ctx->props.limits.timestampPeriod / 1e6;
+            rt_log("rt11: GPU native %s %.3f ms at world %lld us", names[pass], ms, (long long)frame_step_world_us());
+        }
+    }
+    rt11_native_times.finished = 0;
+}
+
+static VkDeviceSize rt11_fog_buffer_size(void) {
+    return RT11_FOG_BYTES + (vk_rt11_fog_visual ? RT11_FOG_PROOF_BYTES : 0) +
+          (vk_rt11_fog_audit ? RT11_FOG_AUDIT_BYTES : 0);
+}
+
 int vk_sun_shadow_prepare(void) {
     if (sunlight.ready) return 1;
     VkCtx *c = vk_ctx();
@@ -1545,7 +1782,7 @@ int vk_sun_shadow_prepare(void) {
     p->ctx = c;
     p->budget = (vk_rt08_screen ? 128u : 64u) << 20;
     if (vk_rt05_shadows && !c->has_fragment_stores) return 0;
-    if (!vk_rt07_local && !vk_sun_shadow_mode_prepare()) return 0;
+    if (!vk_rt07_local && !vk_rt11_fog_geometry && !vk_sun_shadow_mode_prepare()) return 0;
     VkPhysicalDeviceAccelerationStructurePropertiesKHR limit = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
     VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &limit};
@@ -1625,6 +1862,14 @@ int vk_sun_shadow_prepare(void) {
                                              VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
     if (!sun_pipeline(&sunlight.casters, caster_types, 4, sizeof(SunCasterDispatch), sun_casters_spv, sizeof sun_casters_spv))
         return 0;
+    if (vk_rt11_fog_geometry) {
+        scene_timestamps(p, 2);
+        if (c->has_fragment_stores) {
+            CHECK(ray_buffer(p, &sunlight.mode, rt11_fog_buffer_size(),
+                             storage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, upload, 0));
+        }
+        return sunlight.ready = 1;
+    }
     if (vk_rt07_local) {
         handle.accelerationStructure = p->tlas.handle;
         VkDeviceAddress tlas = p->address(c->device, &handle);
@@ -1804,6 +2049,71 @@ VkImage vk_sun_debug_image(void) {
 
 VkImage vk_sun_raw_image(void) {
     return sunlight.dispatched ? sunlight.image[3] : VK_NULL_HANDLE;
+}
+
+VkDescriptorBufferInfo vk_rt11_fog_binding(void) {
+    if (!sunlight.ready || !vk_rt11_fog_geometry || !sunlight.mode.handle) return (VkDescriptorBufferInfo){0};
+    return (VkDescriptorBufferInfo){sunlight.mode.handle, sunlight.mode.offset, rt11_fog_buffer_size()};
+}
+
+int vk_rt11_fog_clear_grid(VkExec *ex) {
+    if (!vk_rt11_fog_binding().buffer) return 0;
+    rec_drain();
+    vk_rt11_native_times_mark(ex, VK_RT11_PASS_GRID_CLEAR, 0);
+    vkCmdFillBuffer(ex->cb, sunlight.mode.handle, sunlight.mode.offset + RT11_FOG_GRID_OFFSET,
+                    RT11_FOG_BYTES - RT11_FOG_GRID_OFFSET, 0);
+    ray_barrier(ex->cb, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    vk_rt11_native_times_mark(ex, VK_RT11_PASS_GRID_CLEAR, 1);
+    ex->recorded += 2;
+    return 1;
+}
+
+int vk_rt11_fog_publish(VkExec *ex, const float light[3], const float eye[3]) {
+    RayProbe *p = &sunlight.scene;
+    if (!sunlight.dispatched || !sunlight.mode.handle) return 0;
+    VkAccelerationStructureDeviceAddressInfoKHR info = {
+        .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
+        .accelerationStructure = p->tlas.handle};
+    VkDeviceAddress address = p->address(p->ctx->device, &info);
+    if (!address) return 0;
+    const struct {
+        VkDeviceAddress scene;
+        uint32_t counters[2];
+        float emitter[4];
+    } header = {.scene = address, .emitter = {light[0] - eye[0], light[1] - eye[1], light[2] - eye[2], 0}};
+    _Static_assert(sizeof header == RT11_FOG_GRID_OFFSET, "RT11 shader header layout");
+    rec_drain();
+    vk_rt11_native_times_mark(ex, VK_RT11_PASS_FOG_HEADER, 0);
+    vkCmdUpdateBuffer(ex->cb, sunlight.mode.handle, sunlight.mode.offset, sizeof header, &header);
+    if (vk_rt11_fog_visual) {
+        vkCmdFillBuffer(ex->cb, sunlight.mode.handle, sunlight.mode.offset + RT11_FOG_BYTES,
+                        rt11_fog_buffer_size() - RT11_FOG_BYTES, 0);
+        ex->recorded++;
+    }
+    VkMemoryBarrier2 barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                        (vk_rt11_fog_visual ? VK_PIPELINE_STAGE_2_CLEAR_BIT : 0),
+        .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+        .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
+    VkDependencyInfo dependency = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .memoryBarrierCount = 1, .pMemoryBarriers = &barrier};
+    rc_vkCmdPipelineBarrier2(ex->cb, &dependency);
+    vk_rt11_native_times_mark(ex, VK_RT11_PASS_FOG_HEADER, 1);
+    ex->recorded += 2;
+    return 1;
+}
+
+void vk_rt11_fog_finish(VkExec *ex) {
+    VkMemoryBarrier2 barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
+    VkDependencyInfo dependency = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .memoryBarrierCount = 1, .pMemoryBarriers = &barrier};
+    rc_vkCmdPipelineBarrier2(ex->cb, &dependency);
+    sunlight.rt11_fog_counted = 1;
+    ex->recorded++;
 }
 
 VkDescriptorBufferInfo vk_rt07_scene_binding(void) {
@@ -2080,6 +2390,188 @@ static void rt08_write_reflection(const char *directory, const RayBuffer *buffer
     rt_log("rt08: %s %s", name, ok ? "written" : "failed");
 }
 
+void vk_rt11_fog_save(const char *directory, unsigned frame) {
+    if (!sunlight.rt11_fog_counted) return;
+    uint32_t blocked = 0;
+    if (vmaCopyAllocationToMemory(vk_ctx()->vma, sunlight.mode.allocation, sunlight.mode.offset + 12,
+                                  &blocked, sizeof blocked) == VK_SUCCESS && blocked) {
+        char name[80];
+        snprintf(name, sizeof name, "rt11-fog-sweep-%02u-shadow.raw", frame);
+        size_t count = blocked < RT11_FOG_PROOF_CAPACITY ? blocked : RT11_FOG_PROOF_CAPACITY;
+        rt08_write_reflection(directory, &sunlight.mode, sunlight.mode.offset + RT11_FOG_BYTES,
+                              count * RT11_FOG_PROOF_STRIDE, name);
+    }
+    if (vk_rt11_fog_audit && !frame) {
+        rt08_write_reflection(directory, &sunlight.mode, sunlight.mode.offset + RT11_FOG_BYTES + RT11_FOG_PROOF_BYTES,
+                              RT11_FOG_AUDIT_BYTES, "rt11-fog-audit-rays.raw");
+        rt08_write_reflection(directory, &sunlight.mode, sunlight.mode.offset,
+                              RT11_FOG_BYTES, "rt11-fog-audit-grid.raw");
+    }
+}
+
+enum { RT11_SOLAR_BYTES = 800 * 448 * 16, RT11_SUN_COVERAGE_BYTES = 800 * 448 * sizeof(uint32_t) };
+
+int vk_rt11_solar_prepare(int mode) {
+    if (sunlight.rt11_solar_tried)
+        return sunlight.rt11_solar.pipe && sunlight.rt11_paths.handle && sunlight.rt11_solar_coverage.handle;
+    sunlight.rt11_solar_tried = 1;
+    int shade = mode == 2;
+    sunlight.rt11_solar_bytes = shade ? RT08_PIXEL_BYTES : RT11_SOLAR_BYTES;
+    const VkDescriptorType types[] = {
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+    VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    VkDeviceSize bytes = sunlight.rt11_solar_bytes;
+    if (shade) {
+        usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bytes += 16;
+    }
+    VkCtx *ctx = vk_ctx();
+    RayProbe *probe = &sunlight.scene;
+    if (!sunlight.push || !probe->ctx || !ctx->has_fragment_stores ||
+        !sun_pipeline(&sunlight.rt11_solar, types, sizeof types / sizeof *types, 112,
+                      rt11_solar_spv, sizeof rt11_solar_spv) ||
+        ray_buffer(probe, &sunlight.rt11_paths, bytes, usage,
+                   vk_rt03_timing ? 0 : VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT, 0) != VK_SUCCESS ||
+        ray_buffer(probe, &sunlight.rt11_solar_coverage, RT11_SUN_COVERAGE_BYTES,
+                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                   vk_rt03_timing ? 0 : VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT, 0) != VK_SUCCESS) {
+        rt_log("rt11: could not reserve solar resources");
+        return 0;
+    }
+    if (shade) {
+        if (ray_buffer(probe, &sunlight.rt11_solar_counts, 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                       VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT, 0) != VK_SUCCESS)
+            rt_log("rt11: no host buffer for caustic coverage");
+        RayProbe clock = {.ctx = ctx};
+        scene_timestamps(&clock, 2);
+        sunlight.rt11_solar_times = clock.timestamps;
+        sunlight.rt11_solar_time_mask = clock.timestamp_mask;
+    }
+    return 1;
+}
+
+VkDescriptorBufferInfo vk_rt11_solar_coverage_binding(void) {
+    return (VkDescriptorBufferInfo){sunlight.rt11_solar_coverage.handle, sunlight.rt11_solar_coverage.offset,
+                                    RT11_SUN_COVERAGE_BYTES};
+}
+
+int vk_rt11_solar_has_coverage(const VkExec *ex) {
+    return sunlight.rt11_solar_coverage_fence && sunlight.rt11_solar_coverage_fence == ex->fence;
+}
+
+int vk_rt11_solar_claim_coverage(const VkExec *ex) {
+    if (!vk_rt11_solar_has_coverage(ex) || sunlight.rt11_solar_coverage_claimed) return 0;
+    sunlight.rt11_solar_coverage_claimed = 1;
+    return 1;
+}
+
+int vk_rt11_solar_clear_coverage(VkExec *ex, int mode) {
+    if (!vk_rt11_solar_prepare(mode)) return 0;
+    rec_drain();
+    vk_rt11_native_times_mark(ex, VK_RT11_PASS_SUN_CLEAR, 0);
+    ray_barrier(ex->cb, COMPUTE | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    vkCmdFillBuffer(ex->cb, sunlight.rt11_solar_coverage.handle, sunlight.rt11_solar_coverage.offset,
+                    RT11_SUN_COVERAGE_BYTES, 0);
+    ray_barrier(ex->cb, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    vk_rt11_native_times_mark(ex, VK_RT11_PASS_SUN_CLEAR, 1);
+    ex->recorded += 3;
+    sunlight.rt11_solar_coverage_fence = ex->fence;
+    sunlight.rt11_solar_coverage_claimed = 0;
+    return 1;
+}
+
+void vk_rt11_solar_record(VkExec *ex, const VkRt08Lighting *lighting,
+                          VkImageView native_sun, const float camera[45 * 4], const float solar[3], int mode) {
+    if (!lighting || !lighting->opaque_guide || !native_sun || !sunlight.push ||
+        !vk_rt11_solar_has_coverage(ex) || sunlight.rt11_solar_recorded || !(lighting->sunlight[0] > 0 || lighting->sunlight[1] > 0 ||
+                                          lighting->sunlight[2] > 0))
+        return;
+    if (!vk_rt11_solar_prepare(mode)) return;
+    int shade = mode == 2;
+    float pc[7][4] = {{camera[28], camera[33], camera[56], camera[57]},
+                     {camera[38], camera[39], camera[42], camera[43]}};
+    for (unsigned row = 0; row < 3; ++row)
+        for (unsigned col = 0; col < 3; ++col)
+            pc[2 + row][col] = camera[4 * col + row];
+    memcpy(pc[5], solar, 3 * sizeof(float));
+    pc[5][3] = (float)mode;
+    memcpy(pc[6], lighting->sunlight, 3 * sizeof(float));
+    const VkDescriptorImageInfo inputs[] = {
+        lighting->device_depth, lighting->linear_depth, lighting->classes, lighting->normals,
+        {lighting->device_depth.sampler, native_sun, VK_IMAGE_LAYOUT_GENERAL}};
+    const VkDescriptorBufferInfo outputs[] = {
+        {sunlight.rt11_paths.handle, sunlight.rt11_paths.offset, sunlight.rt11_solar_bytes + (shade ? 16u : 0u)},
+        {lighting->opaque_guide, 0, RT10_OPAQUE_GUIDE_BYTES}, vk_rt11_solar_coverage_binding()};
+    VkWriteDescriptorSet writes[8];
+    for (unsigned i = 0; i < sizeof writes / sizeof *writes; ++i) {
+        writes[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = i,
+            .descriptorCount = 1, .descriptorType = i < 5 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER :
+                                                           VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pImageInfo = i < 5 ? &inputs[i] : NULL, .pBufferInfo = i < 5 ? NULL : &outputs[i - 5]};
+    }
+    rec_drain();
+    VkQueryPool times = sunlight.rt11_solar_times;
+    if (times) {
+        vkCmdResetQueryPool(ex->cb, times, 0, 2);
+        vkCmdWriteTimestamp2(ex->cb, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, times, 0);
+        ex->recorded += 2;
+    }
+    if (shade) {
+        vkCmdFillBuffer(ex->cb, sunlight.rt11_paths.handle, sunlight.rt11_solar_bytes, 16, 0);
+        ex->recorded++;
+    }
+    ray_barrier(ex->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                COMPUTE, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+    const SunPipeline *pipeline = &sunlight.rt11_solar;
+    vkCmdBindPipeline(ex->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->pipe);
+    sunlight.push(ex->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->layout, 0, sizeof writes / sizeof *writes, writes);
+    vkCmdPushConstants(ex->cb, pipeline->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+    vkCmdDispatch(ex->cb, shade ? 200 : 100, shade ? 112 : 56, 1);
+    ray_barrier(ex->cb, COMPUTE, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
+                VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
+    ex->recorded += 6;
+    if (times) {
+        vkCmdWriteTimestamp2(ex->cb, COMPUTE, times, 1);
+        ex->recorded++;
+    }
+    if (shade && sunlight.rt11_solar_counts.handle) {
+        VkBufferCopy copy = {sunlight.rt11_solar_bytes, 0, 16};
+        vkCmdCopyBuffer(ex->cb, sunlight.rt11_paths.handle, sunlight.rt11_solar_counts.handle, 1, &copy);
+        ray_barrier(ex->cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+        ex->recorded += 2;
+    }
+    if (!vk_rt03_timing) {
+        ray_barrier(ex->cb, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+        ex->recorded++;
+    }
+    sunlight.rt11_solar_recorded = 1;
+    sunlight.rt11_caustic_fence = shade ? ex->fence : 0;
+    vk_exec_draw_new_cb(ex);
+}
+
+void vk_rt11_solar_save(const char *directory) {
+    if (!sunlight.rt11_solar_recorded) return;
+    rt08_write_reflection(directory, &sunlight.rt11_paths, 0, sunlight.rt11_solar_bytes,
+                          sunlight.rt11_caustic_fence ? "rt11-caustic.raw" : "rt11-solar-paths.raw");
+    rt08_write_reflection(directory, &sunlight.rt11_solar_coverage, sunlight.rt11_solar_coverage.offset,
+                          RT11_SUN_COVERAGE_BYTES, "rt11-sun-coverage.raw");
+}
+
+VkDescriptorBufferInfo vk_rt11_caustic_binding(const VkExec *ex) {
+    if (!sunlight.rt11_caustic_fence || sunlight.rt11_caustic_fence != ex->fence)
+        return (VkDescriptorBufferInfo){0};
+    return (VkDescriptorBufferInfo){sunlight.rt11_paths.handle, sunlight.rt11_paths.offset, RT08_PIXEL_BYTES};
+}
+
 static struct {
     SunPipeline pipeline;
     RayBuffer depth, mask;
@@ -2332,7 +2824,8 @@ VkImageView vk_sun_shadow_record(VkExec *ex, const VkSunCaster *caster, uint32_t
                                 const VkTexImage *device, const VkTexImage *linear, const VkTexImage *light, VkImageView classes,
                                 VkImage scene_image, const VkRt08Material *hit_material) {
     RayProbe *p = &sunlight.scene;
-    if (!sunlight.ready || (!vk_rt07_local && !sunlight.mode_copied) || sunlight.dispatched || !draws || draws > VK_SUN_MAX_DRAWS ||
+    int fragment_scene = vk_rt07_local || vk_rt11_fog_geometry;
+    if (!sunlight.ready || (!fragment_scene && !sunlight.mode_copied) || sunlight.dispatched || !draws || draws > VK_SUN_MAX_DRAWS ||
         !opaque || triangles > VK_SUN_MAX_TRIANGLES || opaque > triangles ||
         triangles - opaque > VK_SUN_MAX_CUTOUT_TRIANGLES ||
         (triangles != opaque && (!opacity || sunlight.blas.geometryCount != 2)))
@@ -2353,7 +2846,7 @@ VkImageView vk_sun_shadow_record(VkExec *ex, const VkSunCaster *caster, uint32_t
     }
     VkDescriptorImageInfo images[6];
     const VkTexImage *inputs[] = {device, linear, light};
-    for (unsigned i = 0; !vk_rt07_local && !hit_material && i < 3; i++) {
+    for (unsigned i = 0; !fragment_scene && !hit_material && i < 3; i++) {
         const VkTexImage *t = inputs[i];
         VkImageView view = vk_exec_target_view(t, t->format, VK_IMAGE_VIEW_TYPE_2D, t->aspect, 0, 0, 1, 0);
         if (!view) return VK_NULL_HANDLE;
@@ -2378,7 +2871,7 @@ VkImageView vk_sun_shadow_record(VkExec *ex, const VkSunCaster *caster, uint32_t
     }
     if (p->timestamps) {
         vkCmdResetQueryPool(p->cb, p->timestamps, 0,
-                            vk_rt07_local || vk_rt10_water ? 6 :
+                            vk_rt11_fog_geometry ? 2 : vk_rt07_local || vk_rt10_water ? 6 :
                             vk_rt09_diffuse ? 5 : reconstruct || vk_rt08_screen ? 4 : 3);
         vkCmdWriteTimestamp2(p->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, p->timestamps, 0);
     }
@@ -2451,13 +2944,13 @@ VkImageView vk_sun_shadow_record(VkExec *ex, const VkSunCaster *caster, uint32_t
         sunlight.dispatched = 1;
         return VK_NULL_HANDLE;
     }
-    if (vk_rt07_local) {
+    if (fragment_scene) {
         ray_barrier(p->cb, BUILD, AS_WRITE, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, AS_READ);
         ex->recorded += 10;
         vk_exec_draw_new_cb(ex);
         sunlight.dispatched = 1;
-        rt_log("rt07: %u caster draws, %u triangle capacity, %llu bytes reserved",
-               draws, triangles, (unsigned long long)p->bytes_used);
+        rt_log("%s: %u caster draws, %u triangle capacity, %llu bytes reserved",
+               vk_rt11_fog_geometry ? "rt11" : "rt07", draws, triangles, (unsigned long long)p->bytes_used);
         return VK_NULL_HANDLE;
     }
     VkImageMemoryBarrier2 barriers[5];
@@ -2536,6 +3029,7 @@ VkImageView vk_sun_shadow_status(void) {
 }
 
 int vk_sun_shadow_reset(void) {
+    rt11_native_times_report();
     if (sunlight.wet_timed) {
         VkCtx *ctx = vk_ctx();
         uint64_t tick[4];
@@ -2566,6 +3060,24 @@ int vk_sun_shadow_reset(void) {
     RayProbe *p = &sunlight.scene;
     if (!p->ctx) return 0;
     VkDevice d = p->ctx->device;
+    if (sunlight.rt11_solar_recorded && sunlight.rt11_caustic_fence) {
+        uint64_t solar_ticks[2];
+        if (sunlight.rt11_solar_times &&
+            vkGetQueryPoolResults(d, sunlight.rt11_solar_times, 0, 2, sizeof solar_ticks,
+                                  solar_ticks, sizeof *solar_ticks, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            double elapsed = ((solar_ticks[1] - solar_ticks[0]) & sunlight.rt11_solar_time_mask) *
+                             p->ctx->props.limits.timestampPeriod / 1e6;
+            rt_log("rt11: GPU caustic transport %.3f ms at world %lld us", elapsed, (long long)frame_step_world_us());
+        }
+        uint32_t active;
+        if (sunlight.rt11_solar_counts.handle &&
+            vmaCopyAllocationToMemory(p->ctx->vma, sunlight.rt11_solar_counts.allocation,
+                                      0, &active, sizeof active) == VK_SUCCESS)
+            rt_log("rt11: focused or attenuated %u water pixels at world %lld us", active,
+                   (long long)frame_step_world_us());
+    }
+    sunlight.rt11_solar_recorded = 0;
+    sunlight.rt11_caustic_fence = sunlight.rt11_solar_coverage_fence = 0;
     sun_composite_results(d);
     if (sunlight.diffuse_proof_synced) {
         uint32_t applied;
@@ -2576,13 +3088,16 @@ int vk_sun_shadow_reset(void) {
     }
     sunlight.diffuse_proof_synced = 0;
     uint64_t tick[6];
-    unsigned count = vk_rt07_local ? 2 + 2 * sunlight.local_timed :
+    unsigned count = vk_rt11_fog_geometry ? 2 : vk_rt07_local ? 2 + 2 * sunlight.local_timed :
                      sunlight.rt10_color_timed ? 6 :
                      vk_rt09_diffuse ? 5 : sunlight.reconstruction.pipe || vk_rt08_screen ? 4 : 3;
     if (sunlight.dispatched && p->timestamps &&
         vkGetQueryPoolResults(d, p->timestamps, 0, count, sizeof tick, tick, sizeof *tick, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
         double to_ms = p->ctx->props.limits.timestampPeriod / 1e6;
-        if (vk_rt07_local) {
+        if (vk_rt11_fog_geometry)
+            rt_log("rt11: GPU geometry decode and build %.3f ms at world %lld us",
+                   ((tick[1] - tick[0]) & p->timestamp_mask) * to_ms, (long long)frame_step_world_us());
+        else if (vk_rt07_local) {
             rt_log("rt07: GPU geometry decode and build %.3f ms", ((tick[1] - tick[0]) & p->timestamp_mask) * to_ms);
             for (unsigned i = 2; i + 1 < count; i += 2)
                 rt_log("rt07: GPU point draw %.3f ms", ((tick[i+1] - tick[i]) & p->timestamp_mask) * to_ms);
@@ -2607,6 +3122,14 @@ int vk_sun_shadow_reset(void) {
     }
     if (sunlight.reflection_recorded && sunlight.reflection_readback.handle && !sunlight.rt10_camera_pending)
         rt08_coverage(&sunlight.reflection_readback);
+    if (sunlight.rt11_fog_counted) {
+        uint32_t counts[2];
+        if (vmaCopyAllocationToMemory(p->ctx->vma, sunlight.mode.allocation, sunlight.mode.offset + 8,
+                                      counts, sizeof counts) == VK_SUCCESS)
+            rt_log("rt11: native fog traced %u segments, %u blocked at world %lld us",
+                   counts[0], counts[1], (long long)frame_step_world_us());
+        sunlight.rt11_fog_counted = 0;
+    }
     int current = 0;
     if (sunlight.rigid_action) {
         VkAccelerationStructureInstanceKHR rigid;
@@ -2628,6 +3151,8 @@ int vk_sun_shadow_reset(void) {
 void vk_sun_shadow_release(void) {
     RayProbe *p = &sunlight.scene;
     vk_sun_shadow_reset();
+    if (rt11_native_times.pool) vkDestroyQueryPool(vk_ctx()->device, rt11_native_times.pool, NULL);
+    memset(&rt11_native_times, 0, sizeof rt11_native_times);
     if (sunlight.wet_guide.handle) {
         VkCtx *ctx = vk_ctx();
         vkDestroyQueryPool(ctx->device, sunlight.wet_times, NULL);
@@ -2673,8 +3198,16 @@ void vk_sun_shadow_release(void) {
         vmaDestroyBuffer(p->ctx->vma, sunlight.diffuse_pixels.handle, sunlight.diffuse_pixels.allocation);
     if (sunlight.diffuse_donors.handle)
         vmaDestroyBuffer(p->ctx->vma, sunlight.diffuse_donors.handle, sunlight.diffuse_donors.allocation);
+    if (sunlight.rt11_paths.handle)
+        vmaDestroyBuffer(p->ctx->vma, sunlight.rt11_paths.handle, sunlight.rt11_paths.allocation);
+    if (sunlight.rt11_solar_counts.handle)
+        vmaDestroyBuffer(p->ctx->vma, sunlight.rt11_solar_counts.handle, sunlight.rt11_solar_counts.allocation);
+    if (sunlight.rt11_solar_coverage.handle)
+        vmaDestroyBuffer(p->ctx->vma, sunlight.rt11_solar_coverage.handle, sunlight.rt11_solar_coverage.allocation);
+    vkDestroyQueryPool(d, sunlight.rt11_solar_times, NULL);
     const SunPipeline *pipes[] = {&sunlight.visibility, &sunlight.casters, &sunlight.reconstruction,
-                                 &sunlight.material, &sunlight.reflection_scan, &sunlight.diffuse_filter, &sunlight.water_color};
+                                 &sunlight.material, &sunlight.reflection_scan, &sunlight.diffuse_filter,
+                                 &sunlight.water_color, &sunlight.rt11_solar};
     for (unsigned i = 0; i < sizeof pipes / sizeof *pipes; i++) {
         vkDestroyPipeline(d, pipes[i]->pipe, NULL);
         vkDestroyPipelineLayout(d, pipes[i]->layout, NULL);

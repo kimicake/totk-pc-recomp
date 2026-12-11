@@ -101,6 +101,12 @@ Set TOTK_RT08_TRACE=1 to evaluate supported hits in that capture, or TOTK_RT08_R
 See [RT08 material diagnostics](ray-tracing/stages/RT08-reflections.md#material-diagnostics).
 
 
+Use `TOTK_DUMP_RT11=<world milliseconds>` for the RT11 local fog shadow capture. Use
+`TOTK_DUMP_RT10=<world milliseconds>` with `TOTK_RT11_CAUSTICS=1` for the shore caustic capture.
+Set `TOTK_RT03_TIMING=1` for a 16-frame timing burst. Set `TOTK_RT11_TIMING_MS` to keep the capture
+active for up to 120,000 world milliseconds in a quiet run. Both effects require the 1.4.3 sequential
+Vulkan replay setup and verified native inputs. See the [RT11 stage](ray-tracing/stages/RT11-volumetrics-and-caustics.md).
+
 ## Automated tests and test hooks
 
 | Setting | What it does | Effect of changing it | Safety |
